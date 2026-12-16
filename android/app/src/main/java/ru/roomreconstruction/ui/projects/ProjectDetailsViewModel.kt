@@ -1,0 +1,94 @@
+package ru.roomreconstruction.ui.projects
+
+import android.content.Context
+import android.net.Uri
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
+import javax.inject.Inject
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import ru.roomreconstruction.data.PhotoImageLoader
+import ru.roomreconstruction.domain.ImportPhotosUseCase
+import ru.roomreconstruction.domain.PhotoRepository
+import ru.roomreconstruction.domain.PhotoResult
+import ru.roomreconstruction.domain.PhotoSource
+import ru.roomreconstruction.domain.ProjectRepository
+
+internal data class ImportState(
+    val total: Int = 0,
+    val processed: Int = 0,
+    val accepted: Int = 0,
+    val restored: Int = 0,
+    val failures: Map<Int, PhotoResult> = emptyMap(),
+) {
+    val busy get() = processed < total
+
+    fun next(result: PhotoResult) = copy(
+        processed = processed + 1,
+        accepted = if (result.accepted) accepted + 1 else accepted,
+        restored = if (result == PhotoResult.RESTORED) restored + 1 else restored,
+        failures = if (result.accepted) failures else failures + (processed + 1 to result),
+    )
+}
+
+@HiltViewModel
+internal class ProjectDetailsViewModel @Inject constructor(
+    savedStateHandle: SavedStateHandle,
+    repository: ProjectRepository,
+    private val photos: PhotoRepository,
+    private val images: PhotoImageLoader,
+    private val importPhotos: ImportPhotosUseCase,
+    @param:ApplicationContext private val context: Context,
+) : ViewModel() {
+    private val projectId = checkNotNull(savedStateHandle.get<String>("projectId"))
+    val details = observe(repository.observeDetails(projectId))
+    val excluded = observe(photos.observeExcluded(projectId))
+    private val currentImport = MutableStateFlow(ImportState())
+    val importing = currentImport.asStateFlow()
+    private val updateFailed = MutableStateFlow(false)
+    val inclusionError = updateFailed.asStateFlow()
+
+    fun importSelection(uris: List<Uri>) {
+        add(uris.map { uri ->
+            PhotoSource.fromStream {
+                if (uri.scheme == "content") context.contentResolver.openInputStream(uri) else null
+            }
+        })
+    }
+
+    fun add(sources: List<PhotoSource>) {
+        if (sources.isEmpty() || currentImport.value.busy) return
+        currentImport.value = ImportState(total = sources.size)
+        viewModelScope.launch {
+            importPhotos(projectId, sources).collect { result ->
+                currentImport.value = currentImport.value.next(result)
+            }
+        }
+    }
+
+    fun dismissReport() {
+        if (!currentImport.value.busy) currentImport.value = ImportState()
+        updateFailed.value = false
+    }
+
+    fun setIncluded(id: String, included: Boolean) {
+        viewModelScope.launch {
+            try {
+                photos.setIncluded(projectId, id, included)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                updateFailed.value = true
+            }
+        }
+    }
+
+    suspend fun image(id: String, thumbnail: Boolean) =
+        images.load(projectId, id, thumbnail)?.asImageBitmap()
+}

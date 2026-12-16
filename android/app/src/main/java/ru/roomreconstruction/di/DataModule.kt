@@ -14,6 +14,7 @@ import ru.roomreconstruction.data.RoomProjectRepository
 import ru.roomreconstruction.data.local.ProjectDao
 import ru.roomreconstruction.data.local.ProjectDatabase
 import ru.roomreconstruction.data.local.ProjectFiles
+import ru.roomreconstruction.domain.PhotoRepository
 import ru.roomreconstruction.domain.ProjectRepository
 
 @Module
@@ -21,6 +22,9 @@ import ru.roomreconstruction.domain.ProjectRepository
 internal interface DataModule {
     @Binds
     fun bindRepository(repository: RoomProjectRepository): ProjectRepository
+
+    @Binds
+    fun bindPhotos(repository: RoomProjectRepository): PhotoRepository
 
     companion object {
         @Provides

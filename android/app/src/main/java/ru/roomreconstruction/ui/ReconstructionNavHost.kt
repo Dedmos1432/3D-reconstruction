@@ -48,9 +48,8 @@ fun ReconstructionNavHost(viewModel: ProjectsViewModel = hiltViewModel()) {
             arguments = listOf(navArgument("projectId") { type = NavType.StringType }),
         ) {
             val detailsViewModel: ProjectDetailsViewModel = hiltViewModel()
-            val state by detailsViewModel.details.collectAsStateWithLifecycle()
             ProjectDetailsScreen(
-                state = state,
+                viewModel = detailsViewModel,
                 onBack = { navController.popBackStack() },
                 onDelete = viewModel::requestDeletion,
             )

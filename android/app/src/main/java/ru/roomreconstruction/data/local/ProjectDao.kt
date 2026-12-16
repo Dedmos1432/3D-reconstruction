@@ -81,6 +81,18 @@ internal interface ProjectDao {
     )
     fun observeDetails(projectId: String): Flow<ProjectDetailsRow?>
 
+    @Insert
+    suspend fun insertPhoto(photo: PhotoEntity)
+
+    @Query("SELECT * FROM photos WHERE projectId = :projectId AND contentHash = :hash")
+    suspend fun findByHash(projectId: String, hash: String): PhotoEntity?
+
+    @Query("SELECT * FROM photos WHERE projectId = :projectId AND id = :photoId")
+    suspend fun photo(projectId: String, photoId: String): PhotoEntity?
+
+    @Query("SELECT * FROM photos WHERE projectId = :projectId AND isIncluded = 0 ORDER BY rowid")
+    fun observeExcluded(projectId: String): Flow<List<PhotoEntity>>
+
     @Query("UPDATE photos SET isIncluded = :included WHERE id = :photoId AND projectId = :projectId")
     suspend fun setIncluded(projectId: String, photoId: String, included: Boolean): Int
 }

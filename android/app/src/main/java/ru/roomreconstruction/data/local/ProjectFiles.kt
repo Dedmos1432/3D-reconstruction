@@ -26,6 +26,11 @@ internal class ProjectFiles(private val root: File) {
         }
     }
 
+    fun photoFile(projectId: String, relativePath: String): File {
+        require(Regex("(photos|thumbnails)/[a-zA-Z0-9_-]+[.]jpg").matches(relativePath))
+        return File(directory(projectId), relativePath).also { checkPath(it) }
+    }
+
     fun stageDeletion(id: String): File? {
         val dir = directory(id)
         if (!dir.exists()) return null

@@ -4,53 +4,96 @@ import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import ru.roomreconstruction.R
+import ru.roomreconstruction.domain.Photo
 import ru.roomreconstruction.domain.Project
 import ru.roomreconstruction.domain.ProjectDetails
 import ru.roomreconstruction.domain.RunStage
 import ru.roomreconstruction.domain.RunStatus
 
 @Composable
-fun ProjectDetailsScreen(
-    state: LoadState<ProjectDetails?>,
+internal fun ProjectDetailsScreen(
+    viewModel: ProjectDetailsViewModel,
     onBack: () -> Unit,
     onDelete: (Project) -> Unit,
 ) {
+    val state by viewModel.details.collectAsStateWithLifecycle()
+    val excluded by viewModel.excluded.collectAsStateWithLifecycle()
+    val report by viewModel.importing.collectAsStateWithLifecycle()
+    val failed by viewModel.inclusionError.collectAsStateWithLifecycle()
     val details = (state as? LoadState.Content)?.value
+    val excludedPhotos = (excluded as? LoadState.Content)?.value.orEmpty()
+    var selected by rememberSaveable { mutableStateOf<String?>(null) }
+    var showExcluded by rememberSaveable { mutableStateOf(false) }
+    val grid = rememberLazyGridState()
+    LaunchedEffect(excludedPhotos) {
+        if (excluded is LoadState.Content && excludedPhotos.isEmpty()) showExcluded = false
+    }
     Surface(Modifier.fillMaxSize()) {
-        Box(Modifier.safeDrawingPadding(), contentAlignment = Alignment.TopCenter) {
-            Column(Modifier.widthIn(max = 640.dp).fillMaxWidth()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    TextButton(onClick = onBack) {
-                        Icon(painterResource(R.drawable.ic_back), stringResource(R.string.back))
-                        Spacer(Modifier.width(8.dp))
-                        Text(stringResource(R.string.projects_title))
+        PhotoActions(viewModel, details?.photos?.size ?: 0, report, failed) { onAdd ->
+            val photo = selected
+            if (photo != null && details != null) {
+                PhotoViewer(photo, showExcluded, viewModel) { selected = null }
+                return@PhotoActions
+            }
+            Box(Modifier.safeDrawingPadding(), contentAlignment = Alignment.TopCenter) {
+                Column(Modifier.widthIn(max = 640.dp).fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextButton(onClick = onBack) {
+                            Icon(painterResource(R.drawable.ic_back), stringResource(R.string.back))
+                            Spacer(Modifier.width(8.dp))
+                            Text(stringResource(R.string.projects_title))
+                        }
+                        Spacer(Modifier.weight(1f))
+                        if (details != null && !report.busy) DeleteProjectButton(details.project, onDelete)
                     }
-                    Spacer(Modifier.weight(1f))
-                    if (details != null) DeleteProjectButton(details.project, onDelete)
-                }
-                if (details != null) {
-                    ProjectOverview(details)
-                } else {
-                    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                        when (state) {
-                            LoadState.Loading -> CircularProgressIndicator()
-                            LoadState.ReadError -> Text(stringResource(R.string.projects_read_error))
-                            is LoadState.Content -> Text(stringResource(R.string.project_missing))
+                    if (details == null) {
+                        Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                            when (state) {
+                                LoadState.Loading -> CircularProgressIndicator()
+                                LoadState.ReadError -> Text(stringResource(R.string.projects_read_error))
+                                is LoadState.Content -> Text(stringResource(R.string.project_missing))
+                            }
+                        }
+                    } else {
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(3),
+                            state = grid,
+                            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 24.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            item(span = { GridItemSpan(maxLineSpan) }) {
+                                PhotoHeader(
+                                    details, excludedPhotos, showExcluded, report,
+                                    onToggle = { showExcluded = !showExcluded },
+                                    onAdd = {
+                                        showExcluded = false
+                                        onAdd()
+                                    },
+                                )
+                                if (excluded is LoadState.ReadError) Text(stringResource(R.string.projects_read_error))
+                            }
+                            val visible = if (showExcluded) excludedPhotos else details.photos
+                            itemsIndexed(visible, key = { _, item -> item.id }) { index, item ->
+                                PhotoTile(item.id, index, viewModel) { selected = item.id }
+                            }
+                            item(span = { GridItemSpan(maxLineSpan) }) { ReconstructionSections(details) }
                         }
                     }
                 }
@@ -60,42 +103,100 @@ fun ProjectDetailsScreen(
 }
 
 @Composable
-private fun ProjectOverview(details: ProjectDetails) {
-    val count = details.photos.size
-    Column(
-        Modifier.verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
+private fun PhotoHeader(
+    details: ProjectDetails,
+    excluded: List<Photo>,
+    showExcluded: Boolean,
+    report: ImportState,
+    onToggle: () -> Unit,
+    onAdd: () -> Unit,
+) {
+    var tips by rememberSaveable { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(
             details.project.name,
-            modifier = Modifier.padding(bottom = 6.dp),
             style = MaterialTheme.typography.headlineLarge,
             fontWeight = FontWeight.Bold,
         )
-        ProjectSection(R.drawable.ic_photos, R.string.photos, R.string.add_photos) {
-            Text(photoQuantity(R.plurals.photo_count, count))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                stringResource(R.string.photos),
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.primaryContainer) {
+                Text(
+                    stringResource(R.string.accepted_count, details.photos.size),
+                    Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    style = MaterialTheme.typography.labelLarge,
+                )
+            }
         }
+        Text(
+            stringResource(R.string.capture_hint),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (tips) {
+            Text(
+                stringResource(R.string.capture_tips),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        TextButton(onClick = { tips = !tips }, contentPadding = PaddingValues(horizontal = 0.dp)) {
+            Text(stringResource(if (tips) R.string.hide_tips else R.string.show_tips))
+        }
+        Button(
+            onClick = onAdd,
+            enabled = !report.busy,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+            shape = RoundedCornerShape(16.dp),
+        ) {
+            if (report.busy) {
+                Text(stringResource(R.string.progress, report.processed, report.total))
+            } else {
+                Icon(painterResource(R.drawable.ic_plus), null)
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(R.string.add_photos))
+            }
+        }
+        if (excluded.isNotEmpty()) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(selected = !showExcluded, onClick = { if (showExcluded) onToggle() }, label = {
+                    Text(stringResource(R.string.in_set))
+                })
+                FilterChip(selected = showExcluded, onClick = { if (!showExcluded) onToggle() }, label = {
+                    Text(stringResource(R.string.excluded_count, excluded.size))
+                })
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReconstructionSections(details: ProjectDetails) {
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         ProjectSection(R.drawable.ic_scan, R.string.reconstruction, R.string.build_model) {
             val run = details.latestRun
-            if (run == null) {
-                Text(stringResource(R.string.no_run))
-            } else {
+            if (run != null) {
                 RunLabel(run.status)
                 if (run.status == RunStatus.PROCESSING) {
                     run.currentStage?.let { Text(stringResource(it.label())) }
                 }
             }
-            if (count < 3) Text(photoQuantity(R.plurals.missing_photos, 3 - count))
+            if (details.missingPhotos > 0) {
+                Text(photoQuantity(R.plurals.missing_photos, details.missingPhotos))
+            } else {
+                Text(stringResource(R.string.enough_photos))
+            }
+            Text(stringResource(R.string.unavailable))
         }
         ProjectSection(R.drawable.ic_cube, R.string.model, R.string.open_model) {
             Text(stringResource(if (details.latestModel == null) R.string.no_model else R.string.has_model))
         }
-        Text(
-            stringResource(R.string.unavailable),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 4.dp),
-        )
     }
 }
 

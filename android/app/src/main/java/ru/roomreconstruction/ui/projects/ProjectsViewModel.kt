@@ -1,6 +1,5 @@
 package ru.roomreconstruction.ui.projects
 
-import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -28,7 +27,7 @@ sealed interface LoadState<out T> {
     data object ReadError : LoadState<Nothing>
 }
 
-private fun <T> ViewModel.observe(source: Flow<T>): StateFlow<LoadState<T>> =
+internal fun <T> ViewModel.observe(source: Flow<T>): StateFlow<LoadState<T>> =
     source.map<T, LoadState<T>> { LoadState.Content(it) }
         .catch { emit(LoadState.ReadError) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), LoadState.Loading)
@@ -98,13 +97,4 @@ class ProjectsViewModel @Inject constructor(
             }
         }
     }
-}
-
-@HiltViewModel
-class ProjectDetailsViewModel @Inject constructor(
-    savedStateHandle: SavedStateHandle,
-    repository: ProjectRepository,
-) : ViewModel() {
-    private val projectId = checkNotNull(savedStateHandle.get<String>("projectId"))
-    val details = observe(repository.observeDetails(projectId))
 }

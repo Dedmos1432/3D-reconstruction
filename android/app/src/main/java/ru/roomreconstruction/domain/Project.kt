@@ -17,7 +17,9 @@ data class ProjectDetails(
     val photos: List<Photo>,
     val latestRun: ReconstructionRun?,
     val latestModel: ReconstructionModel?,
-)
+) {
+    val missingPhotos: Int get() = (3 - photos.size).coerceAtLeast(0)
+}
 
 data class Photo(val id: String, val width: Int, val height: Int, val orientation: Int?)
 

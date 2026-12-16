@@ -25,6 +25,13 @@ __pycache__/
 *.log
 /backend/storage/
 /backend/work/
+*.jpg
+*.jpeg
+*.glb
+*.gltf
+*.ply
+*.obj
+*.mvs
 ~$*.docx
 .DS_Store
 Thumbs.db
