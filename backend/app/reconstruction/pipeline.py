@@ -1,4 +1,4 @@
-"""M4 → SfM. Каждый запуск владеет одной новой рабочей директорией."""
+"""M4 → SfM → OpenMVS → GLB. Каждый запуск владеет одной новой рабочей директорией."""
 
 import json
 import subprocess
@@ -9,6 +9,8 @@ from uuid import uuid4
 
 from .models import PhotoInput, PipelineError, RunConfig
 from .preprocessing import prepare
+
+DEFAULT_CONFIG = RunConfig()
 
 
 def save_json(path: Path, value: dict) -> None:
@@ -65,8 +67,25 @@ def _prepare_inputs(photos: Iterable[PhotoInput], root: Path, config: RunConfig)
 
 
 def run_sfm(
-    photos: Iterable[PhotoInput], work_dir: Path, config: RunConfig = RunConfig()
+    photos: Iterable[PhotoInput], work_dir: Path, config: RunConfig = DEFAULT_CONFIG
 ) -> dict:
+    return _run(photos, work_dir, config, full=False)
+
+
+def run_reconstruction(
+    photos: Iterable[PhotoInput], work_dir: Path, config: RunConfig = DEFAULT_CONFIG
+) -> dict:
+    return _run(photos, work_dir, config, full=True)
+
+
+def current_stage(root: Path, fallback: str) -> str:
+    try:
+        return (root / "stage.txt").read_text(encoding="ascii").strip() or fallback
+    except OSError:
+        return fallback
+
+
+def _run(photos, work_dir: Path, config: RunConfig, *, full: bool) -> dict:
     run_id = uuid4().hex
     root = work_dir.absolute() / run_id
     stage = "preparation"
@@ -88,17 +107,19 @@ def run_sfm(
         stage = "matching"
         # Изолируем нативные библиотеки и их глобальные настройки журналов.
         # В команду попадает только путь, построенный сервером.
+        command = [sys.executable, "-m", "app.reconstruction.worker", str(root)]
+        if full:
+            command.append("--full")
         with (root / "diagnostics.log").open("wb") as log:
             process = subprocess.run(
-                [sys.executable, "-m", "app.reconstruction.worker", str(root)],
+                command,
                 cwd=Path(__file__).resolve().parents[2],
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 check=False,
             )
         if process.returncode != 0:
-            if (root / "mapper.started").exists():
-                stage = "sfm"
+            stage = current_stage(root, stage)
             raise PipelineError(
                 "worker_failed",
                 "Вычислительный процесс прервался.",
@@ -110,7 +131,7 @@ def run_sfm(
     except (OSError, ValueError):
         result = failure(
             run_id,
-            stage,
+            current_stage(root, stage),
             PipelineError(
                 "storage_error",
                 "Не удалось сохранить или прочитать данные запуска.",

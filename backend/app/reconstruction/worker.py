@@ -1,4 +1,4 @@
-"""Изолированный процесс OpenCV и COLMAP. Ему передаётся подготовленная папка."""
+"""Изолированный процесс OpenCV, COLMAP и OpenMVS. Ему передаётся подготовленная папка."""
 
 import json
 import sys
@@ -11,7 +11,7 @@ import pycolmap
 from .geometry_verification import require_scene
 from .image_graph import build_graph
 from .models import PipelineError, RunConfig
-from .pipeline import failure, save_json
+from .pipeline import current_stage, failure, save_json
 from .sfm import reconstruct
 
 
@@ -41,7 +41,7 @@ def unregistered(packet: dict, result: dict) -> list[dict]:
     return unused
 
 
-def compute(root: Path) -> None:
+def compute(root: Path, *, full: bool = False) -> None:
     packet = json.loads((root / "img.json").read_text(encoding="utf-8"))
     config = RunConfig.model_validate(packet["config"])
     stats = {
@@ -50,6 +50,7 @@ def compute(root: Path) -> None:
         "input_count": len(packet["images"]),
     }
     stage = "matching"
+    sparse = None
     try:
         cv2.setNumThreads(2)
         build_graph(root, packet, config)
@@ -65,10 +66,20 @@ def compute(root: Path) -> None:
         finally:
             save_json(root / "img.json", packet)
         stage = "sfm"
-        (root / "mapper.started").touch()
+        (root / "stage.txt").write_text(stage, encoding="ascii")
         sparse = reconstruct(root, packet, config, stats)
-        result = dict(runId=root.name, stage=stage, status="success", **sparse)
+        if full:
+            from .full import finish_model
+
+            save_json(root / "sfm.json", sparse)
+            output = finish_model(root, packet, sparse, stats)
+            stage = "validation"
+        else:
+            output = sparse
+        result = dict(runId=root.name, stage=stage, status="success", **output)
     except PipelineError as exc:
+        if exc.__cause__ is not None:
+            traceback.print_exc(file=sys.stderr)
         result = failure(root.name, stage, exc)
     except OSError:
         result = failure(
@@ -80,7 +91,7 @@ def compute(root: Path) -> None:
                 "Проверьте права на запись и свободное место.",
             ),
         )
-    except Exception:
+    except Exception:  # noqa: BLE001 — граница вычислительного процесса
         traceback.print_exc(file=sys.stderr)  # Только локальный diagnostics.log.
         result = failure(
             root.name,
@@ -91,6 +102,11 @@ def compute(root: Path) -> None:
                 "Проверьте установку библиотек и повторите обработку.",
             ),
         )
+    if result["status"] == "error":
+        result["stage"] = current_stage(root, stage)
+        if sparse is not None:
+            result["registered"] = sparse["registered"]
+            result["sfm"] = "sfm.json"
     result.update(
         stats=stats,
         images=[{"id": im["id"], "name": im["name"]} for im in packet["images"]],
@@ -102,4 +118,4 @@ def compute(root: Path) -> None:
 
 
 if __name__ == "__main__":
-    compute(Path(sys.argv[1]))
+    compute(Path(sys.argv[1]), full="--full" in sys.argv[2:])

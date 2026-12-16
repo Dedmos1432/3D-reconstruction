@@ -36,4 +36,9 @@ class Features:
 class PipelineError(Exception):
     def __init__(self, code: str, message: str, action: str, **details):
         super().__init__(message)
-        self.error = dict(code=code, message=message, action=action, details=details)
+        self.error = {
+            "code": code,
+            "message": message,
+            "action": action,
+            "details": details,
+        }

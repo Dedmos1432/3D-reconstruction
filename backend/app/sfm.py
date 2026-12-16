@@ -8,7 +8,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from .reconstruction.models import PhotoInput, RunConfig
-from .reconstruction.pipeline import run_sfm
+from .reconstruction.pipeline import run_reconstruction, run_sfm
 
 
 class Parser(argparse.ArgumentParser):
@@ -25,8 +25,8 @@ def main(argv=None) -> int:
     parser = Parser(
         add_help=False,
         prog="python -m app.sfm",
-        usage="%(prog)s ПАПКА [--config ФАЙЛ] [--work-dir КАТАЛОГ]",
-        description="Разреженная реконструкция по JPEG из одной папки.",
+        usage="%(prog)s ПАПКА [--config ФАЙЛ] [--work-dir КАТАЛОГ] [--full]",
+        description="Реконструкция по JPEG из одной папки. По умолчанию выполняется только SfM.",
     )
     inputs = parser.add_argument_group("Входные данные")
     options = parser.add_argument_group("Параметры")
@@ -38,6 +38,9 @@ def main(argv=None) -> int:
         default=Path("work"),
         metavar="КАТАЛОГ",
         help="Родительская папка запусков, по умолчанию work",
+    )
+    options.add_argument(
+        "--full", action="store_true", help="Продолжить через OpenMVS до GLB"
     )
     options.add_argument("-h", "--help", action="help", help="Показать справку")
     args = parser.parse_args(argv)
@@ -56,10 +59,13 @@ def main(argv=None) -> int:
         print("Проверьте путь к фотографиям и параметры файла JSON.", file=sys.stderr)
         return 2
 
-    result = run_sfm(photos, args.work_dir, config)
+    run = run_reconstruction if args.full else run_sfm
+    result = run(photos, args.work_dir, config)
     # Большой массив координат доступен в файле, в терминале достаточно сводки.
     summary = {k: v for k, v in result.items() if k not in ("points", "cameras")}
     path = args.work_dir / result["runId"] / "result.json"
+    if result.get("model"):
+        summary["model"] = str((path.parent / result["model"]).resolve())
     if path.is_file():
         summary["result"] = str(path.resolve())
     print(json.dumps(summary, ensure_ascii=False, indent=2))

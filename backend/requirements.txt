@@ -4,6 +4,8 @@ uvicorn==0.57.0
 pillow==13.0.0
 opencv-python-headless==5.1.0.95
 pycolmap==4.2.1
+plyfile==1.1.5
+trimesh==5.2.5
 python-multipart==0.0.34
 
 # Зависимости перечисленных пакетов.

@@ -52,7 +52,7 @@ class PipelineTests(TestCase):
         self.assertEqual(len(result["isolated"]), 3)
         self.assertEqual(len(result["unregistered"]), 3)
         self.assertEqual(result["stats"]["pairs"], 3)
-        self.assertFalse((folder / "mapper.started").exists())
+        self.assertFalse((folder / "stage.txt").exists())
         self.assertFalse((folder / "cloud.ply").exists())
 
     def test_cli_returns_readable_json_on_failure(self):

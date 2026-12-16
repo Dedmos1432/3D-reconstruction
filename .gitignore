@@ -25,6 +25,7 @@ __pycache__/
 *.log
 /backend/storage/
 /backend/work/
+/backend/.tools/
 *.jpg
 *.jpeg
 *.glb
