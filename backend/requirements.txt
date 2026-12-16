@@ -3,6 +3,8 @@ fastapi==0.168.1
 uvicorn==0.57.0
 pillow==13.0.0
 opencv-python-headless==5.1.0.95
+pycolmap==4.2.1
+python-multipart==0.0.34
 
 # Зависимости перечисленных пакетов.
 annotated-doc==0.0.7

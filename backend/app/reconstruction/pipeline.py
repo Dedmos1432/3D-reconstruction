@@ -1,0 +1,124 @@
+"""M4 → SfM. Каждый запуск владеет одной новой рабочей директорией."""
+
+import json
+import subprocess
+import sys
+from collections.abc import Iterable
+from pathlib import Path
+from uuid import uuid4
+
+from .models import PhotoInput, PipelineError, RunConfig
+from .preprocessing import prepare
+
+
+def save_json(path: Path, value: dict) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(
+        json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2),
+        encoding="utf-8",
+    )
+    tmp.replace(path)
+
+
+def failure(run_id: str, stage: str, error: PipelineError) -> dict:
+    return {"runId": run_id, "status": "error", "stage": stage, "error": error.error}
+
+
+def _prepare_inputs(photos: Iterable[PhotoInput], root: Path, config: RunConfig):
+    for folder in ("originals", "images", "thumbnails"):
+        (root / folder).mkdir()
+    images = []
+    hashes = {}
+    for index, photo in enumerate(photos, start=1):
+        image = prepare(photo, f"p{index:06d}", root, config)
+        previous = hashes.get(image["sha256"])
+        if previous is not None:
+            raise PipelineError(
+                "duplicate_input",
+                "В наборе повторяется снимок.",
+                "Оставьте одну копию и добавьте другой ракурс.",
+                photos=[previous, image["name"]],
+            )
+        hashes[image["sha256"]] = image["name"]
+        images.append(image)
+    if len(images) < 3:
+        raise PipelineError(
+            "too_few_images",
+            "Для реконструкции нужны три разных снимка.",
+            "Добавьте недостающие ракурсы.",
+            missing=3 - len(images),
+        )
+    save_json(
+        root / "img.json",
+        {
+            "runId": root.name,
+            "config": config.model_dump(),
+            "images": images,
+            "database": "database.db",
+            "pairs": [],
+            "camera_model": "SIMPLE_RADIAL",
+            "features": "SIFT",
+            "matching": "L2",
+            "verification": "F_USAC_DEFAULT",
+        },
+    )
+
+
+def run_sfm(
+    photos: Iterable[PhotoInput], work_dir: Path, config: RunConfig = RunConfig()
+) -> dict:
+    run_id = uuid4().hex
+    root = work_dir.absolute() / run_id
+    stage = "preparation"
+    try:
+        root.mkdir(parents=True)
+    except OSError:
+        return failure(
+            run_id,
+            stage,
+            PipelineError(
+                "storage_error",
+                "Не удалось создать папку запуска.",
+                "Проверьте свободное место и права на запись.",
+            ),
+        )
+    try:
+        save_json(root / "config.json", config.model_dump())
+        _prepare_inputs(photos, root, config)
+        stage = "matching"
+        # Изолируем нативные библиотеки и их глобальные настройки журналов.
+        # В команду попадает только путь, построенный сервером.
+        with (root / "diagnostics.log").open("wb") as log:
+            process = subprocess.run(
+                [sys.executable, "-m", "app.reconstruction.worker", str(root)],
+                cwd=Path(__file__).resolve().parents[2],
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+        if process.returncode != 0:
+            if (root / "mapper.started").exists():
+                stage = "sfm"
+            raise PipelineError(
+                "worker_failed",
+                "Вычислительный процесс прервался.",
+                "Проверьте установку зависимостей и доступную память.",
+            )
+        return json.loads((root / "result.json").read_text(encoding="utf-8"))
+    except PipelineError as exc:
+        result = failure(run_id, stage, exc)
+    except (OSError, ValueError):
+        result = failure(
+            run_id,
+            stage,
+            PipelineError(
+                "storage_error",
+                "Не удалось сохранить или прочитать данные запуска.",
+                "Проверьте доступ к файлам и свободное место.",
+            ),
+        )
+    try:
+        save_json(root / "result.json", result)
+    except OSError:
+        pass  # При заполненном диске ошибка всё равно возвращается клиенту.
+    return result
