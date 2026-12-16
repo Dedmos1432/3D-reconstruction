@@ -1,0 +1,6 @@
+-r requirements.txt
+
+# HTTP-клиент для тестов без открытия сетевого порта.
+httpx==0.29.0
+certifi==2026.11.20
+httpcore==1.0.9

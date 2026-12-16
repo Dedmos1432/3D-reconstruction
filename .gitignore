@@ -1,0 +1,30 @@
+# Android Studio и Gradle
+.idea/
+*.iml
+local.properties
+.gradle/
+.kotlin/
+build/
+.cxx/
+captures/
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+
+# Локальные настройки, рабочие данные и результаты
+.env
+*.log
+/backend/storage/
+/backend/work/
+~$*.docx
+.DS_Store
+Thumbs.db

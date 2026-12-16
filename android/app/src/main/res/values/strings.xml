@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">3D-реконструкция помещений</string>
+    <string name="projects_title">Проекты</string>
+    <string name="projects_empty">Проектов пока нет</string>
+    <string name="projects_hint">Создайте отдельный проект для каждой комнаты, которую хотите отсканировать.</string>
+    <string name="projects_read_error">Не удалось прочитать данные. Проверьте свободное место и откройте приложение снова.</string>
+    <string name="new_project">Новый проект</string>
+    <string name="create_project">Создать проект</string>
+    <string name="create">Создать</string>
+    <string name="room_name">Название помещения</string>
+    <string name="name_example">Например, Гостиная</string>
+    <string name="name_required">Введите название помещения</string>
+    <string name="cancel">Отмена</string>
+    <string name="delete">Удалить</string>
+    <string name="delete_project">Удалить проект «%1$s»</string>
+    <string name="delete_title">Удалить проект?</string>
+    <string name="delete_message">Проект «%1$s», его фотографии и модели будут удалены без возможности восстановления. Оригиналы в галерее и экспортированные файлы сохранятся.</string>
+    <string name="create_error">Не удалось создать проект. Проверьте свободное место и попробуйте ещё раз.</string>
+    <string name="delete_error">Не удалось удалить проект. Проверьте доступ к файлам и повторите попытку.</string>
+    <string name="cleanup_title">Удаление не завершено</string>
+    <string name="cleanup_error">Проект убран из списка, но часть файлов осталась. При следующем запуске приложение повторит очистку.</string>
+    <string name="got_it">Понятно</string>
+    <string name="back">К списку проектов</string>
+    <string name="project_missing">Проект не найден. Вернитесь к списку проектов.</string>
+    <string name="photos">Фотографии</string>
+    <string name="add_photos">Добавить фото</string>
+    <string name="reconstruction">Реконструкция</string>
+    <string name="build_model">Построить модель</string>
+    <string name="model">3D-модель</string>
+    <string name="open_model">Открыть модель</string>
+    <string name="no_run">Запусков пока нет</string>
+    <string name="no_model">Готовой модели пока нет</string>
+    <string name="has_model">Модель сохранена</string>
+    <string name="unavailable">Съёмка, импорт и работа с 3D-моделями в этой версии недоступны.</string>
+    <string name="queued">В очереди</string>
+    <string name="processing">В обработке</string>
+    <string name="ready">Готово</string>
+    <string name="failed">Ошибка</string>
+    <string name="preparation">Подготовка изображений</string>
+    <string name="matching">Сопоставление снимков</string>
+    <string name="sfm">Восстановление положения камер</string>
+    <string name="mvs">Восстановление плотного облака</string>
+    <string name="model_stage">Формирование модели</string>
+    <string name="saving">Сохранение модели</string>
+    <plurals name="photo_count">
+        <item quantity="one">%d фотография</item>
+        <item quantity="few">%d фотографии</item>
+        <item quantity="many">%d фотографий</item>
+        <item quantity="other">%d фотографий</item>
+    </plurals>
+    <plurals name="missing_photos">
+        <item quantity="one">Для запуска нужен ещё %d снимок</item>
+        <item quantity="few">Для запуска нужны ещё %d снимка</item>
+        <item quantity="many">Для запуска нужно ещё %d снимков</item>
+        <item quantity="other">Для запуска нужно ещё %d снимков</item>
+    </plurals>
+</resources>

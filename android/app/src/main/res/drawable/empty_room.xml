@@ -1,0 +1,29 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="198dp" android:height="157.5dp"
+    android:viewportWidth="264" android:viewportHeight="210">
+    <!-- Рамка сканирования и сетка пола -->
+    <path android:strokeColor="#429D94" android:strokeWidth="2.5" android:strokeLineCap="round"
+        android:pathData="M18,52 V30 Q18,20 28,20 H50 M214,20 H236 Q246,20 246,30 V52 M18,158 V180 Q18,190 28,190 H50 M214,190 H236 Q246,190 246,180 V158" />
+    <path android:fillColor="#26287D79" android:pathData="M30,141 L132,87 L234,141 L132,195 Z"/>
+    <path android:fillColor="#3D9E96" android:pathData="M42,134 L132,86 L222,134 V140 L132,188 L42,140 Z"/>
+    <path android:fillColor="#D0EFE6" android:pathData="M42,134 L132,86 L222,134 L132,182 Z"/>
+    <path android:strokeColor="#8CCFC3" android:strokeWidth="1"
+        android:pathData="M64.5,122 l90,48 M87,110 l90,48 M109.5,98 l90,48 M64.5,146 l90,-48 M87,158 l90,-48 M109.5,170 l90,-48"/>
+    <!-- Левая стена с дверным проёмом -->
+    <path android:fillColor="#94D9CA" android:pathData="M42,134 V71 L132,23 V86 Z"/>
+    <path android:fillColor="#B6F2E2" android:pathData="M42,71 l-5,-3 L132,17 V23 Z"/>
+    <path android:fillColor="#418D87" android:pathData="M37,68 l5,3 V140 l-5,-3 Z"/>
+    <path android:fillColor="#27716D" android:pathData="M61,124 V77 L93,60 V107 Z"/>
+    <path android:fillColor="#FFE0A2" android:pathData="M67,121 V79 L93,65 V107 Z"/>
+    <path android:fillColor="#FFECCC" android:pathData="M67,121 L93,107 L143,134 L117,148 Z"/>
+    <!-- Правая стена и рама окна -->
+    <path android:fillColor="#287878" android:pathData="M132,23 L222,71 V134 L132,86 Z"/>
+    <path android:fillColor="#6FBFB6" android:pathData="M132,17 L227,68 L222,71 L132,23 Z"/>
+    <path android:fillColor="#1E6366" android:pathData="M222,71 l5,-3 V137 l-5,3 Z"/>
+    <path android:fillColor="#A2E3DA" android:pathData="M151,50 L202,77 V109 L151,82 Z"/>
+    <path android:fillColor="#DDF9F4" android:pathData="M151,50 L202,77 V83 L168,91 L151,82 Z"/>
+    <path android:strokeColor="#287878" android:strokeWidth="3" android:pathData="M176,62 V97"/>
+    <path android:fillColor="#74BCB4" android:pathData="M151,82 L202,109 l-6,3 l-51,-27 Z"/>
+    <path android:strokeColor="#FFF6C0" android:strokeWidth="1.8" android:pathData="M37,102 L132,51 L227,102"/>
+    <path android:fillColor="#FFF5B9" android:pathData="M136,51 a4,4 0,1 1,-8 0 a4,4 0,1 1,8 0"/>
+</vector>
