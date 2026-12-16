@@ -1,0 +1,142 @@
+package ru.roomreconstruction.data.local
+
+import android.graphics.BitmapFactory
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.channels.FileChannel
+import java.security.MessageDigest
+import org.json.JSONObject
+
+/** Подмножество glTF, записываемое M6. Читаем именно файл D2, а не ответ HTTP. */
+internal object GlbVerifier {
+    fun verify(file: File, sha256: String) {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.forEachBlock { bytes, size -> digest.update(bytes, 0, size) }
+        check(digest.digest().toHexString() == sha256)
+        file.inputStream().channel.use { channel ->
+            val size = channel.size()
+            require(size in 28..Int.MAX_VALUE.toLong())
+            val bytes = channel.map(FileChannel.MapMode.READ_ONLY, 0, size).order(ByteOrder.LITTLE_ENDIAN)
+            require(bytes.int == 0x46546C67 && bytes.int == 2 && bytes.int == size.toInt())
+            val jsonSize = bytes.int
+            require(bytes.int == 0x4E4F534A && jsonSize in 1..(bytes.remaining() - 8) && jsonSize % 4 == 0)
+            val json = ByteArray(jsonSize)
+            bytes.get(json)
+            val doc = JSONObject(json.toString(Charsets.UTF_8))
+            val binSize = bytes.int
+            require(bytes.int == 0x004E4942 && binSize == bytes.remaining() && binSize % 4 == 0)
+            validate(doc, bytes.slice().order(ByteOrder.LITTLE_ENDIAN))
+        }
+    }
+
+    private fun validate(doc: JSONObject, bin: ByteBuffer) {
+        require(doc.getJSONObject("asset").getString("version") == "2.0")
+        require(!doc.has("extensionsRequired"))
+        val buffers = doc.getJSONArray("buffers")
+        val buffer = buffers.getJSONObject(0)
+        val size = buffer.getInt("byteLength")
+        require(buffers.length() == 1 && !buffer.has("uri") && size > 0 && bin.limit() - size in 0..3)
+
+        fun view(index: Int): ByteBuffer {
+            val item = doc.getJSONArray("bufferViews").getJSONObject(index)
+            val start = item.optInt("byteOffset", 0)
+            val count = item.getInt("byteLength")
+            require(item.getInt("buffer") == 0 && !item.has("byteStride"))
+            require(start in 0 until size && start % 4 == 0 && count in 1..(size - start))
+            val copy = bin.duplicate()
+            copy.position(start)
+            copy.limit(start + count)
+            return copy.slice().order(ByteOrder.LITTLE_ENDIAN)
+        }
+
+        val images = doc.getJSONArray("images")
+        require(images.length() > 0)
+        for (i in 0 until images.length()) {
+            val image = images.getJSONObject(i)
+            require(!image.has("uri"))
+            val bytes = view(image.getInt("bufferView"))
+            val content = ByteArray(bytes.remaining())
+            bytes.get(content)
+            val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(content, 0, content.size, options)
+            require(options.outWidth > 0 && options.outHeight > 0)
+            require(options.outMimeType in listOf("image/jpeg", "image/png"))
+            require(options.outMimeType == image.getString("mimeType"))
+            options.inJustDecodeBounds = false
+            options.inSampleSize = (maxOf(options.outWidth, options.outHeight) / 128).coerceAtLeast(1)
+            checkNotNull(BitmapFactory.decodeByteArray(content, 0, content.size, options)).recycle()
+        }
+
+        fun accessor(index: Int, type: String, component: Int, stride: Int): ByteBuffer {
+            val item = doc.getJSONArray("accessors").getJSONObject(index)
+            require(!item.has("sparse") && item.getString("type") == type)
+            require(item.getInt("componentType") == component)
+            val bytes = view(item.getInt("bufferView"))
+            val offset = item.optInt("byteOffset", 0)
+            val count = item.getInt("count")
+            require(offset in 0 until bytes.limit() && offset % 4 == 0)
+            require(count in 1..((bytes.limit() - offset) / stride))
+            bytes.position(offset)
+            bytes.limit(offset + count * stride)
+            return bytes.slice().order(ByteOrder.LITTLE_ENDIAN)
+        }
+
+        val meshes = doc.getJSONArray("meshes")
+        require(meshes.length() > 0)
+        val scene = doc.getJSONArray("scenes").getJSONObject(doc.getInt("scene"))
+        val nodes = doc.getJSONArray("nodes")
+        val reachable = mutableSetOf<Int>()
+        val visited = mutableSetOf<Int>()
+        val pending = ArrayDeque<Int>()
+        val roots = scene.getJSONArray("nodes")
+        repeat(roots.length()) { pending.add(roots.getInt(it)) }
+        while (pending.isNotEmpty()) {
+            val id = pending.removeFirst()
+            require(visited.add(id))
+            val node = nodes.getJSONObject(id)
+            if (node.has("mesh")) reachable.add(node.getInt("mesh"))
+            node.optJSONArray("children")?.let { children ->
+                repeat(children.length()) { pending.add(children.getInt(it)) }
+            }
+        }
+        require(reachable == (0 until meshes.length()).toSet())
+        for (i in 0 until meshes.length()) {
+            val primitives = meshes.getJSONObject(i).getJSONArray("primitives")
+            require(primitives.length() > 0)
+            for (j in 0 until primitives.length()) {
+                val part = primitives.getJSONObject(j)
+                require(part.optInt("mode", 4) == 4)
+                val mat = doc.getJSONArray("materials").getJSONObject(part.getInt("material"))
+                val color = mat.getJSONObject("pbrMetallicRoughness").getJSONObject("baseColorTexture")
+                require(color.optInt("texCoord", 0) == 0)
+                val texture = doc.getJSONArray("textures").getJSONObject(color.getInt("index"))
+                images.getJSONObject(texture.getInt("source"))
+                val attrs = part.getJSONObject("attributes")
+                val positions = accessor(attrs.getInt("POSITION"), "VEC3", 5126, 12).asFloatBuffer()
+                val uv = accessor(attrs.getInt("TEXCOORD_0"), "VEC2", 5126, 8).asFloatBuffer()
+                val count = positions.limit() / 3
+                require(count >= 3 && uv.limit() == count * 2)
+                while (positions.hasRemaining()) require(positions.get().isFinite())
+                while (uv.hasRemaining()) require(uv.get().isFinite())
+                // Экспортёр M6 использует UNSIGNED_INT для всех индексов.
+                val indices = accessor(part.getInt("indices"), "SCALAR", 5125, 4).asIntBuffer()
+                require(indices.remaining() % 3 == 0)
+                while (indices.hasRemaining()) {
+                    val a = indices.get()
+                    val b = indices.get()
+                    val c = indices.get()
+                    require(a in 0 until count && b in 0 until count && c in 0 until count)
+                    require(a != b && a != c && b != c)
+                    val x = positions[3 * b].toDouble() - positions[3 * a]
+                    val y = positions[3 * b + 1].toDouble() - positions[3 * a + 1]
+                    val z = positions[3 * b + 2].toDouble() - positions[3 * a + 2]
+                    val u = positions[3 * c].toDouble() - positions[3 * a]
+                    val v = positions[3 * c + 1].toDouble() - positions[3 * a + 1]
+                    val w = positions[3 * c + 2].toDouble() - positions[3 * a + 2]
+                    require(x * v != y * u || y * w != z * v || z * u != x * w)
+                }
+            }
+        }
+    }
+}

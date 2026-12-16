@@ -1,3 +1,5 @@
+import asyncio
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
@@ -6,11 +8,33 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
 
+from .api.reconstructions import router as jobs_router
 from .api.sfm import router as sfm_router
+from .jobs import JobError, JobQueue
 
-app = FastAPI(title="3D-реконструкция помещений", openapi_url=None)
+
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    jobs = JobQueue(application.state.work_dir)
+    application.state.jobs = jobs
+    await asyncio.to_thread(jobs.start)
+    try:
+        yield
+    finally:
+        await asyncio.to_thread(jobs.close)
+
+
+app = FastAPI(lifespan=lifespan, title="3D-реконструкция помещений", openapi_url=None)
 app.state.work_dir = Path(__file__).resolve().parents[1] / "work"
 app.include_router(sfm_router)
+app.include_router(jobs_router)
+
+
+@app.exception_handler(JobError)
+async def job_error(request: Request, exc: JobError) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status, content={"status": "ERROR", "error": exc.error}
+    )
 
 
 @app.get("/health")
@@ -30,7 +54,7 @@ async def invalid_request(
             "error": {
                 "code": "invalid_request",
                 "message": "Неверный формат входных данных.",
-                "action": "Передайте JPEG в полях photos и настройки JSON в поле config.",
+                "action": "Проверьте идентификаторы, файлы photos и настройки JSON в поле config.",
             },
         },
     )

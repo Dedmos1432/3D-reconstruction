@@ -17,5 +17,6 @@ import androidx.room.RoomDatabase
     autoMigrations = [AutoMigration(from = 1, to = 2)],
 )
 internal abstract class ProjectDatabase : RoomDatabase() {
+    abstract fun runDao(): RunDao
     abstract fun projectDao(): ProjectDao
 }

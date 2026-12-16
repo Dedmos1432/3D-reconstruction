@@ -1,3 +1,5 @@
+import java.net.URI
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.compose.compiler)
@@ -5,6 +7,12 @@ plugins {
     alias(libs.plugins.hilt)
     alias(libs.plugins.room)
 }
+
+val serverUrl = providers.gradleProperty("BASE_URL").orElse("http://10.0.2.2:8000/").get()
+val debugUri = URI(serverUrl)
+require(debugUri.scheme in listOf("https", "http") && debugUri.host != null &&
+    debugUri.userInfo == null && debugUri.query == null && debugUri.fragment == null && serverUrl.endsWith("/")
+) { "Укажите BASE_URL с адресом сервера и завершающим /." }
 
 android {
     namespace = "ru.roomreconstruction"
@@ -19,6 +27,16 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    buildTypes {
+        debug {
+            buildConfigField("String", "BASE_URL", "\"$serverUrl\"")
+        }
+        release {
+            val secureUrl = serverUrl.replaceFirst(Regex("^http:"), "https:")
+            buildConfigField("String", "BASE_URL", "\"$secureUrl\"")
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -26,6 +44,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 

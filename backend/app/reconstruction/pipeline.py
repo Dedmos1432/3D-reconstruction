@@ -5,12 +5,15 @@ import subprocess
 import sys
 from collections.abc import Iterable
 from pathlib import Path
+from threading import Lock
 from uuid import uuid4
 
 from .models import PhotoInput, PipelineError, RunConfig
 from .preprocessing import prepare
 
 DEFAULT_CONFIG = RunConfig()
+# Общий лимит нативных вычислений для очереди и прежних диагностических маршрутов.
+COMPUTE_SLOT = Lock()
 
 
 def save_json(path: Path, value: dict) -> None:
@@ -101,16 +104,26 @@ def _run(photos, work_dir: Path, config: RunConfig, *, full: bool) -> dict:
                 "Проверьте свободное место и права на запись.",
             ),
         )
+    return process_run(root, photos, config, full=full)
+
+
+def process_run(
+    root: Path, photos: Iterable[PhotoInput], config: RunConfig, *, full: bool
+) -> dict:
+    """Запуск в уже выделенной папке. Имя папки совпадает с runId."""
+    run_id = root.name
+    stage = "preparation"
     try:
         save_json(root / "config.json", config.model_dump())
         _prepare_inputs(photos, root, config)
         stage = "matching"
+        (root / "stage.txt").write_text(stage, encoding="ascii")
         # Изолируем нативные библиотеки и их глобальные настройки журналов.
         # В команду попадает только путь, построенный сервером.
         command = [sys.executable, "-m", "app.reconstruction.worker", str(root)]
         if full:
             command.append("--full")
-        with (root / "diagnostics.log").open("wb") as log:
+        with COMPUTE_SLOT, (root / "diagnostics.log").open("wb") as log:
             process = subprocess.run(
                 command,
                 cwd=Path(__file__).resolve().parents[2],

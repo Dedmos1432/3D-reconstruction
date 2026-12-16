@@ -1,0 +1,88 @@
+package ru.roomreconstruction.data
+
+import androidx.room.Room
+import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
+import java.util.UUID
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Test
+import ru.roomreconstruction.data.local.PhotoEntity
+import ru.roomreconstruction.data.local.ProjectDatabase
+import ru.roomreconstruction.data.local.ProjectFiles
+import ru.roomreconstruction.domain.Project
+import ru.roomreconstruction.domain.RunStage
+import ru.roomreconstruction.domain.RunStatus
+
+class RunStoreTest {
+    private val context = InstrumentationRegistry.getInstrumentation().targetContext
+    private val db = Room.inMemoryDatabaseBuilder(context, ProjectDatabase::class.java).build()
+    private val dao = db.runDao()
+    private val root = File(context.cacheDir, UUID.randomUUID().toString())
+    private val files = ProjectFiles(root)
+    private val repository = RoomProjectRepository(db.projectDao(), files)
+    private val store = RunStore(db, repository, files)
+    private val report = mapOf<String, String?>("a" to null, "b" to null, "c" to null)
+
+    @Before
+    fun prepare() = runBlocking {
+        repository.create(Project("p", "Зал"))
+        repository.create(Project("q", "Кухня"))
+        for (id in "abcx") {
+            val owner = if (id == 'x') "q" else "p"
+            db.projectDao().insertPhoto(
+                PhotoEntity("$id", owner, "photos/$id.jpg", "thumbnails/$id.jpg", 20, 20, 1, "$id"),
+            )
+        }
+    }
+
+    @After
+    fun cleanup() {
+        db.close()
+        root.deleteRecursively()
+    }
+
+    @Test
+    fun snapshotDoesNotChangeAndFailureUsesNewId() = runBlocking {
+        val run = store.create("p").id
+        repository.setIncluded("p", "a", false)
+        assertEquals(report.keys, store.inputs("p", run).map { it.id }.toSet())
+        assertTrue(dao.participation(run).all { it.isUsed == null })
+        assertTrue(runCatching { store.create("p") }.isFailure)
+        assertEquals(1, dao.pending().size)
+        store.fail("p", run, "Ошибка", report + ("b" to "Нет связи"))
+        assertEquals(false, dao.participation(run)[1].isUsed)
+        assertEquals("Нет связи", dao.participation(run)[1].exclusionReason)
+        assertFalse(store.advance("p", run, RunStage.SAVING))
+        db.projectDao().setIncluded("p", "a", true)
+        assertNotEquals(run, store.create("p").id)
+    }
+
+    @Test
+    fun finalTransitionsAndLateDeliveryAreIdempotent() = runBlocking {
+        val run = store.create("p").id
+        assertFalse(store.advance("q", run, RunStage.SAVING))
+        assertTrue(runCatching { dao.finish("p", run, report, null, "models/$run.glb") }.isFailure)
+        assertNull(dao.model(run))
+        store.advance("p", run, RunStage.SAVING)
+        assertTrue(dao.finish("p", run, report, null, "models/$run.glb"))
+        assertFalse(dao.finish("p", run, report, null, "models/another.glb"))
+        store.fail("p", run, "Поздняя ошибка")
+        assertEquals(RunStatus.READY, dao.find("p", run)?.status)
+        val later = store.create("p").id
+        store.advance("p", later, RunStage.SAVING)
+        assertTrue(runCatching { store.save("p", later, "bad".byteInputStream(), "bad", report) }.isFailure)
+        assertFalse(files.modelFile("p", later, true).exists())
+        store.fail("p", later, "Повреждён файл")
+        assertEquals(run, repository.observeDetails("p").first()?.latestModel?.runId)
+        assertEquals(3, dao.inputs("p", later).size)
+        repository.delete("p")
+        store.save("p", later, "late".byteInputStream(), "bad", report)
+        assertFalse(files.directory("p").exists())
+        assertNull(dao.find("p", later))
+        assertTrue(db.projectDao().exists("q"))
+    }
+}

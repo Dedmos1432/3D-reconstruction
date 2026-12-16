@@ -54,6 +54,15 @@ internal class RoomProjectRepository @Inject constructor(
         }
     }
 
+    // Та же критическая секция для публикации модели, восстановления и удаления проекта.
+    internal suspend fun <T> withProjectWrite(action: suspend () -> T): T =
+        withContext(Dispatchers.IO) {
+            writes.withLock {
+                recoverIfNeeded()
+                withContext(NonCancellable) { action() }
+            }
+        }
+
     override fun observeProjects(): Flow<List<ProjectSummary>> = flow {
         writes.withLock { recoverIfNeeded() }
         emitAll(dao.observeProjects().map { rows ->

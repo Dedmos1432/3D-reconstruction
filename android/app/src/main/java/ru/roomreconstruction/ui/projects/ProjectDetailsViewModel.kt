@@ -13,6 +13,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import ru.roomreconstruction.R
+import ru.roomreconstruction.domain.StartReconstructionUseCase
 import ru.roomreconstruction.data.PhotoImageLoader
 import ru.roomreconstruction.domain.ImportPhotosUseCase
 import ru.roomreconstruction.domain.PhotoRepository
@@ -43,6 +45,7 @@ internal class ProjectDetailsViewModel @Inject constructor(
     repository: ProjectRepository,
     private val photos: PhotoRepository,
     private val images: PhotoImageLoader,
+    private val startReconstruction: StartReconstructionUseCase,
     private val importPhotos: ImportPhotosUseCase,
     @param:ApplicationContext private val context: Context,
 ) : ViewModel() {
@@ -53,6 +56,31 @@ internal class ProjectDetailsViewModel @Inject constructor(
     val importing = currentImport.asStateFlow()
     private val updateFailed = MutableStateFlow(false)
     val inclusionError = updateFailed.asStateFlow()
+
+    private val starting = MutableStateFlow(false)
+    val isStarting = starting.asStateFlow()
+    private val launchFailure = MutableStateFlow<Int?>(null)
+    val launchError = launchFailure.asStateFlow()
+
+    fun networkDenied() {
+        launchFailure.value = R.string.network_denied
+    }
+
+    fun start() {
+        if (!starting.compareAndSet(false, true)) return
+        launchFailure.value = null
+        viewModelScope.launch {
+            try {
+                startReconstruction(projectId)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                launchFailure.value = R.string.start_failed
+            } finally {
+                starting.value = false
+            }
+        }
+    }
 
     fun importSelection(uris: List<Uri>) {
         add(uris.map { uri ->

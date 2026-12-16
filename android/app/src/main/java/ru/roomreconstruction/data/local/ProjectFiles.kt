@@ -31,6 +31,12 @@ internal class ProjectFiles(private val root: File) {
         return File(directory(projectId), relativePath).also { checkPath(it) }
     }
 
+    fun modelFile(projectId: String, runId: String, pending: Boolean = false): File {
+        require(validId.matches(runId))
+        val extension = if (pending) "part" else "glb"
+        return File(directory(projectId), "models/$runId.$extension").also { checkPath(it) }
+    }
+
     fun stageDeletion(id: String): File? {
         val dir = directory(id)
         if (!dir.exists()) return null

@@ -1,5 +1,11 @@
 package ru.roomreconstruction.ui.projects
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
@@ -93,7 +99,9 @@ internal fun ProjectDetailsScreen(
                             itemsIndexed(visible, key = { _, item -> item.id }) { index, item ->
                                 PhotoTile(item.id, index, viewModel) { selected = item.id }
                             }
-                            item(span = { GridItemSpan(maxLineSpan) }) { ReconstructionSections(details) }
+                            item(span = { GridItemSpan(maxLineSpan) }) {
+                                ReconstructionSections(details, report.busy, viewModel)
+                            }
                         }
                     }
                 }
@@ -177,25 +185,55 @@ private fun PhotoHeader(
 }
 
 @Composable
-private fun ReconstructionSections(details: ProjectDetails) {
+private fun ReconstructionSections(details: ProjectDetails, importing: Boolean, viewModel: ProjectDetailsViewModel) {
+    val context = LocalContext.current
+    val starting by viewModel.isStarting.collectAsStateWithLifecycle()
+    val launchError by viewModel.launchError.collectAsStateWithLifecycle()
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+        if (allowed) viewModel.start() else viewModel.networkDenied()
+    }
+    val run = details.latestRun
+    val active = run?.status == RunStatus.QUEUED || run?.status == RunStatus.PROCESSING
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        ProjectSection(R.drawable.ic_scan, R.string.reconstruction, R.string.build_model) {
-            val run = details.latestRun
+        ProjectSection(
+            R.drawable.ic_scan,
+            R.string.reconstruction,
+            if (run?.status == RunStatus.ERROR) R.string.retry_model else R.string.build_model,
+            enabled = !active && !starting && !importing && details.missingPhotos == 0,
+            onClick = {
+                if (Build.VERSION.SDK_INT >= 37 &&
+                    context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    permission.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+                } else {
+                    viewModel.start()
+                }
+            },
+        ) {
             if (run != null) {
                 RunLabel(run.status)
                 if (run.status == RunStatus.PROCESSING) {
                     run.currentStage?.let { Text(stringResource(it.label())) }
                 }
             }
-            if (details.missingPhotos > 0) {
+            if (active || starting) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (run?.status == RunStatus.QUEUED) Text(stringResource(R.string.queued_hint))
+            run?.errorMessage?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            launchError?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
+            if (!active && details.missingPhotos > 0) {
                 Text(photoQuantity(R.plurals.missing_photos, details.missingPhotos))
-            } else {
+            } else if (!active && run == null) {
                 Text(stringResource(R.string.enough_photos))
             }
-            Text(stringResource(R.string.unavailable))
         }
         ProjectSection(R.drawable.ic_cube, R.string.model, R.string.open_model) {
-            Text(stringResource(if (details.latestModel == null) R.string.no_model else R.string.has_model))
+            val message = when (details.latestModel?.runId) {
+                null -> R.string.no_model
+                run?.id -> R.string.has_model
+                else -> R.string.previous_model
+            }
+            Text(stringResource(message))
+            if (details.latestModel != null) Text(stringResource(R.string.model_preview_pending))
         }
     }
 }
@@ -205,6 +243,8 @@ private fun ProjectSection(
     @DrawableRes icon: Int,
     @StringRes title: Int,
     @StringRes action: Int,
+    enabled: Boolean = false,
+    onClick: () -> Unit = {},
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Surface(
@@ -230,8 +270,8 @@ private fun ProjectSection(
                 )
             }
             FilledTonalButton(
-                enabled = false,
-                onClick = {},
+                enabled = enabled,
+                onClick = onClick,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
             ) {
