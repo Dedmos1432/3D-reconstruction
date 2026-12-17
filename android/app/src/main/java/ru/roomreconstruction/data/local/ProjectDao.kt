@@ -64,7 +64,8 @@ internal interface ProjectDao {
         SELECT p.*, r.id AS run_id, r.projectId AS run_projectId, r.createdAt AS run_createdAt,
             r.status AS run_status, r.currentStage AS run_currentStage,
             r.processingParameters AS run_processingParameters, r.errorMessage AS run_errorMessage,
-            m.id AS model_id, m.runId AS model_runId, m.filePath AS model_filePath
+            m.id AS model_id, m.runId AS model_runId, m.filePath AS model_filePath,
+            m.sha256 AS model_sha256
         FROM projects p
         LEFT JOIN reconstruction_runs r ON r.id = (
             SELECT id FROM reconstruction_runs WHERE projectId = p.id

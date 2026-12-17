@@ -11,6 +11,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import ru.roomreconstruction.ui.viewer.ModelViewerScreen
 import ru.roomreconstruction.ui.projects.ProjectChange
 import ru.roomreconstruction.ui.projects.ProjectDetailsScreen
 import ru.roomreconstruction.ui.projects.ProjectDetailsViewModel
@@ -52,7 +53,21 @@ fun ReconstructionNavHost(viewModel: ProjectsViewModel = hiltViewModel()) {
                 viewModel = detailsViewModel,
                 onBack = { navController.popBackStack() },
                 onDelete = viewModel::requestDeletion,
+                onOpenModel = { project, run ->
+                    navController.navigate("$PROJECTS/${Uri.encode(project)}/model/${Uri.encode(run)}") {
+                        launchSingleTop = true
+                    }
+                },
             )
+        }
+        composable(
+            "$PROJECTS/{projectId}/model/{runId}",
+            arguments = listOf(
+                navArgument("projectId") { type = NavType.StringType },
+                navArgument("runId") { type = NavType.StringType },
+            ),
+        ) {
+            ModelViewerScreen(hiltViewModel()) { navController.popBackStack() }
         }
     }
     dialog?.let { ProjectDialogContent(it, viewModel::confirm, viewModel::dismiss) }

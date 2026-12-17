@@ -75,7 +75,7 @@ internal class RunStore @Inject constructor(
                 check(temp.renameTo(target))
                 var registered = false
                 try {
-                    registered = dao.finish(project, run, report, null, "models/$run.glb")
+                    registered = dao.finish(project, run, report, null, "models/$run.glb", checksum)
                     check(registered)
                 } finally {
                     if (!registered) target.delete()

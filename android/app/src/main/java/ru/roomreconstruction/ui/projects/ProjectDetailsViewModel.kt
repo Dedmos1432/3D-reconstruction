@@ -18,6 +18,7 @@ import ru.roomreconstruction.domain.StartReconstructionUseCase
 import ru.roomreconstruction.data.PhotoImageLoader
 import ru.roomreconstruction.domain.ImportPhotosUseCase
 import ru.roomreconstruction.domain.PhotoRepository
+import ru.roomreconstruction.domain.ModelRepository
 import ru.roomreconstruction.domain.PhotoResult
 import ru.roomreconstruction.domain.PhotoSource
 import ru.roomreconstruction.domain.ProjectRepository
@@ -43,6 +44,7 @@ internal data class ImportState(
 internal class ProjectDetailsViewModel @Inject constructor(
     savedStateHandle: SavedStateHandle,
     repository: ProjectRepository,
+    models: ModelRepository,
     private val photos: PhotoRepository,
     private val images: PhotoImageLoader,
     private val startReconstruction: StartReconstructionUseCase,
@@ -50,6 +52,7 @@ internal class ProjectDetailsViewModel @Inject constructor(
     @param:ApplicationContext private val context: Context,
 ) : ViewModel() {
     private val projectId = checkNotNull(savedStateHandle.get<String>("projectId"))
+    val history = observe(models.history(projectId))
     val details = observe(repository.observeDetails(projectId))
     val excluded = observe(photos.observeExcluded(projectId))
     private val currentImport = MutableStateFlow(ImportState())

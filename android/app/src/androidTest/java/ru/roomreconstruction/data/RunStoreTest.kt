@@ -13,6 +13,7 @@ import org.junit.Test
 import ru.roomreconstruction.data.local.PhotoEntity
 import ru.roomreconstruction.data.local.ProjectDatabase
 import ru.roomreconstruction.data.local.ProjectFiles
+import ru.roomreconstruction.domain.MissingModel
 import ru.roomreconstruction.domain.Project
 import ru.roomreconstruction.domain.RunStage
 import ru.roomreconstruction.domain.RunStatus
@@ -59,6 +60,26 @@ class RunStoreTest {
         assertFalse(store.advance("p", run, RunStage.SAVING))
         db.projectDao().setIncluded("p", "a", true)
         assertNotEquals(run, store.create("p").id)
+    }
+
+    @Test
+    fun onlyRegisteredIntactModelsOfTheProjectCanOpen() = runBlocking {
+        val models = RoomModelRepository(db, repository, files, context)
+        val id = store.create("p").id
+        assertTrue(runCatching { models.open("p", id) }.exceptionOrNull() is MissingModel)
+        store.advance("p", id, RunStage.SAVING)
+        assertTrue(dao.finish("p", id, report, null, "models/$id.glb"))
+        assertTrue(runCatching { models.open("p", id) }.exceptionOrNull() is MissingModel)
+        files.modelFile("p", id).writeBytes(ByteArray(64))
+        assertTrue(runCatching { models.open("q", id) }.exceptionOrNull() is MissingModel)
+        assertTrue(runCatching { models.open("p", id) }.exceptionOrNull() is IllegalArgumentException)
+        val next = store.create("p").id
+        store.fail("p", next, "Нет связей")
+        val history = models.history("p").first()
+        assertEquals(2, history.size)
+        assertEquals(id, history.single { it.hasModel }.run.id)
+        assertTrue(history.single { it.hasModel }.photos.all { it.used == true })
+        assertEquals("Нет связей", history.single { !it.hasModel }.run.errorMessage)
     }
 
     @Test

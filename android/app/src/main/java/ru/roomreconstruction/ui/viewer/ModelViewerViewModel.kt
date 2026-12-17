@@ -1,0 +1,87 @@
+package ru.roomreconstruction.ui.viewer
+
+import android.net.Uri
+import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import dagger.hilt.android.lifecycle.HiltViewModel
+import javax.inject.Inject
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import ru.roomreconstruction.R
+import ru.roomreconstruction.domain.MissingModel
+import ru.roomreconstruction.domain.ModelRepository
+import ru.roomreconstruction.domain.ModelScene
+
+internal sealed interface ViewerState {
+    data object Loading : ViewerState
+    class Error(val message: Int) : ViewerState
+    class Loaded(val scene: ModelScene, val camera: OrbitCamera) : ViewerState
+}
+
+@HiltViewModel
+internal class ModelViewerViewModel @Inject constructor(
+    saved: SavedStateHandle,
+    private val models: ModelRepository,
+) : ViewModel() {
+    private val projectId = checkNotNull(saved.get<String>("projectId"))
+    private val runId = checkNotNull(saved.get<String>("runId"))
+    val filename = "model-$runId.glb"
+    private val current = MutableStateFlow<ViewerState>(ViewerState.Loading)
+    val state = current.asStateFlow()
+    private val saving = MutableStateFlow(false)
+    val exporting = saving.asStateFlow()
+    private val notice = MutableStateFlow<Int?>(null)
+    val message = notice.asStateFlow()
+
+    init {
+        load()
+    }
+
+    fun load() {
+        current.value = ViewerState.Loading
+        viewModelScope.launch {
+            current.value = try {
+                val scene = models.open(projectId, runId)
+                withContext(Dispatchers.Default) { ViewerState.Loaded(scene, OrbitCamera(scene)) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: MissingModel) {
+                ViewerState.Error(R.string.model_missing)
+            } catch (_: OutOfMemoryError) {
+                ViewerState.Error(R.string.viewer_memory)
+            } catch (_: Exception) {
+                ViewerState.Error(R.string.model_corrupt)
+            }
+        }
+    }
+
+    fun export(uri: Uri?) {
+        val loaded = current.value as? ViewerState.Loaded ?: return
+        if (uri == null || !saving.compareAndSet(false, true)) return
+        viewModelScope.launch {
+            try {
+                models.export(projectId, runId, loaded.scene.checksum, uri.toString())
+                notice.value = R.string.export_done
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: MissingModel) {
+                notice.value = R.string.model_missing
+            } catch (_: OutOfMemoryError) {
+                notice.value = R.string.export_failed
+            } catch (_: Exception) {
+                notice.value = R.string.export_failed
+            } finally {
+                saving.value = false
+            }
+        }
+    }
+
+    fun showMessage(id: Int?) {
+        notice.value = id
+    }
+}

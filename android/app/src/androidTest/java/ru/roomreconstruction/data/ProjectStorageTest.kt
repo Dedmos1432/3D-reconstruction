@@ -93,7 +93,7 @@ class ProjectStorageTest {
         }
         open()
         assertEquals(Project("legacy", "Мастерская"), repository.observeProjects().first().single().project)
-        assertEquals(2, sql.version)
+        assertEquals(3, sql.version)
         photo("first", "legacy")
         assertEquals(1, repository.observeDetails("legacy").first()!!.photos.size)
     }

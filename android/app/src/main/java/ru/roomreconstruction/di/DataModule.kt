@@ -12,6 +12,8 @@ import java.io.File
 import javax.inject.Singleton
 import ru.roomreconstruction.data.ReconstructionCoordinator
 import ru.roomreconstruction.data.RoomProjectRepository
+import ru.roomreconstruction.data.RoomModelRepository
+import ru.roomreconstruction.domain.ModelRepository
 import ru.roomreconstruction.data.remote.ReconstructionApi
 import ru.roomreconstruction.domain.ReconstructionRepository
 import ru.roomreconstruction.data.local.ProjectDao
@@ -31,6 +33,9 @@ internal interface DataModule {
 
     @Binds
     fun bindReconstruction(coordinator: ReconstructionCoordinator): ReconstructionRepository
+
+    @Binds
+    fun bindModels(repository: RoomModelRepository): ModelRepository
 
     companion object {
         @Provides

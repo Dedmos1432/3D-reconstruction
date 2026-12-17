@@ -7,14 +7,17 @@ import java.nio.ByteOrder
 import java.nio.channels.FileChannel
 import java.security.MessageDigest
 import org.json.JSONObject
+import ru.roomreconstruction.domain.ModelScene
+import ru.roomreconstruction.domain.TexturedPart
 
 /** Подмножество glTF, записываемое M6. Читаем именно файл D2, а не ответ HTTP. */
 internal object GlbVerifier {
-    fun verify(file: File, sha256: String) {
+    fun verify(file: File, sha256: String?): ModelScene {
         val digest = MessageDigest.getInstance("SHA-256")
         file.forEachBlock { bytes, size -> digest.update(bytes, 0, size) }
-        check(digest.digest().toHexString() == sha256)
-        file.inputStream().channel.use { channel ->
+        val actual = digest.digest().toHexString()
+        check(sha256 == null || actual == sha256)
+        return file.inputStream().channel.use { channel ->
             val size = channel.size()
             require(size in 28..Int.MAX_VALUE.toLong())
             val bytes = channel.map(FileChannel.MapMode.READ_ONLY, 0, size).order(ByteOrder.LITTLE_ENDIAN)
@@ -26,11 +29,11 @@ internal object GlbVerifier {
             val doc = JSONObject(json.toString(Charsets.UTF_8))
             val binSize = bytes.int
             require(bytes.int == 0x004E4942 && binSize == bytes.remaining() && binSize % 4 == 0)
-            validate(doc, bytes.slice().order(ByteOrder.LITTLE_ENDIAN))
+            validate(doc, bytes.slice().order(ByteOrder.LITTLE_ENDIAN), actual)
         }
     }
 
-    private fun validate(doc: JSONObject, bin: ByteBuffer) {
+    private fun validate(doc: JSONObject, bin: ByteBuffer, digest: String): ModelScene {
         require(doc.getJSONObject("asset").getString("version") == "2.0")
         require(!doc.has("extensionsRequired"))
         val buffers = doc.getJSONArray("buffers")
@@ -50,6 +53,8 @@ internal object GlbVerifier {
             return copy.slice().order(ByteOrder.LITTLE_ENDIAN)
         }
 
+        val parts = mutableListOf<TexturedPart>()
+        val atlases = mutableListOf<ByteArray>()
         val images = doc.getJSONArray("images")
         require(images.length() > 0)
         for (i in 0 until images.length()) {
@@ -58,6 +63,7 @@ internal object GlbVerifier {
             val bytes = view(image.getInt("bufferView"))
             val content = ByteArray(bytes.remaining())
             bytes.get(content)
+            atlases.add(content)
             val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(content, 0, content.size, options)
             require(options.outWidth > 0 && options.outHeight > 0)
@@ -95,6 +101,8 @@ internal object GlbVerifier {
             val id = pending.removeFirst()
             require(visited.add(id))
             val node = nodes.getJSONObject(id)
+            // В M6 единое преобразование уже применено к позициям.
+            require(!node.has("matrix") && !node.has("translation") && !node.has("rotation") && !node.has("scale"))
             if (node.has("mesh")) reachable.add(node.getInt("mesh"))
             node.optJSONArray("children")?.let { children ->
                 repeat(children.length()) { pending.add(children.getInt(it)) }
@@ -111,7 +119,12 @@ internal object GlbVerifier {
                 val color = mat.getJSONObject("pbrMetallicRoughness").getJSONObject("baseColorTexture")
                 require(color.optInt("texCoord", 0) == 0)
                 val texture = doc.getJSONArray("textures").getJSONObject(color.getInt("index"))
-                images.getJSONObject(texture.getInt("source"))
+                val atlas = texture.getInt("source")
+                require(atlas in atlases.indices)
+                val factor = mat.getJSONObject("pbrMetallicRoughness").optJSONArray("baseColorFactor")
+                val tint = FloatArray(4) { k ->
+                    (factor?.getDouble(k)?.toFloat() ?: 1f).also { require(it in 0f..1f) }
+                }
                 val attrs = part.getJSONObject("attributes")
                 val positions = accessor(attrs.getInt("POSITION"), "VEC3", 5126, 12).asFloatBuffer()
                 val uv = accessor(attrs.getInt("TEXCOORD_0"), "VEC2", 5126, 8).asFloatBuffer()
@@ -136,7 +149,12 @@ internal object GlbVerifier {
                     val w = positions[3 * c + 2].toDouble() - positions[3 * a + 2]
                     require(x * v != y * u || y * w != z * v || z * u != x * w)
                 }
+                positions.rewind()
+                uv.rewind()
+                indices.rewind()
+                parts.add(TexturedPart(positions, uv, indices, atlas, tint))
             }
         }
+        return ModelScene(parts, atlases, digest)
     }
 }

@@ -2,6 +2,7 @@ package ru.roomreconstruction.ui
 
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.room.Room
@@ -34,6 +35,57 @@ class ServerExchangeTest {
 
     private fun waitFor(matcher: SemanticsMatcher) {
         compose.waitUntil(30_000) { compose.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    /** Снимок окна включает отдельный слой GLSurfaceView. Сравниваем только область модели. */
+    private fun checkGestures() {
+        val area = compose.onNodeWithContentDescription(label(R.string.viewer_gestures))
+        val bounds = area.fetchSemanticsNode().boundsInWindow
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        fun sample(): List<Int> {
+            val screen = checkNotNull(automation.takeScreenshot())
+            return try {
+                List(20 * 20) { i ->
+                    val x = bounds.left + bounds.width * (i % 20 + 1) / 21
+                    val y = bounds.top + bounds.height * (i / 20 + 1) / 21
+                    screen.getPixel(x.toInt(), y.toInt())
+                }
+            } finally {
+                screen.recycle()
+            }
+        }
+        compose.waitUntil(10_000) { sample().distinct().size > 50 }
+        val initial = sample()
+        fun checkChange(previous: List<Int>) {
+            compose.waitUntil(10_000) {
+                val current = sample()
+                current.indices.count { current[it] != previous[it] } > 50
+            }
+        }
+        area.performTouchInput {
+            val delta = Offset(width * 0.12f, 0f)
+            down(0, center - delta)
+            down(1, center + delta)
+            moveTo(0, center - delta * 2f)
+            moveTo(1, center + delta * 2f)
+            up(1)
+            up(0)
+        }
+        checkChange(initial)
+        val zoomed = sample()
+        area.performTouchInput {
+            val delta = Offset(width * 0.12f, 0f)
+            down(0, center - delta)
+            down(1, center + delta)
+            updatePointerTo(0, center)
+            updatePointerTo(1, center + delta * 2f)
+            move()
+            up(1)
+            up(0)
+        }
+        checkChange(zoomed)
+        compose.onNodeWithText(label(R.string.reset_view)).performClick()
+        compose.waitUntil(10_000) { sample() == initial }
     }
 
     @Test
@@ -105,11 +157,25 @@ class ServerExchangeTest {
                 result.forEachBlock { bytes, count -> sha.update(bytes, 0, count) }
                 Log.i("RoomExchange", "bytes=${result.length()} sha256=${sha.digest().toHexString()}")
                 assertTrue(result.length() > 28)
+                assertNotNull(dao.model(run)?.sha256)
                 assertFalse(files.modelFile(project, run, pending = true).exists())
             }
             open()
             compose.onNode(hasScrollToIndexAction()).performScrollToIndex(5)
             compose.onNodeWithText(label(R.string.has_model)).performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText(label(R.string.open_model)).performScrollTo().performClick()
+            val rendered = hasText(label(R.string.reset_view)) and isEnabled()
+            waitFor(rendered)
+            checkGestures()
+            compose.onNodeWithText(label(R.string.export_glb)).assertIsEnabled()
+            compose.onNodeWithContentDescription(label(R.string.back_to_project)).performClick()
+            waitFor(hasScrollToIndexAction())
+            compose.onNode(hasScrollToIndexAction()).performScrollToIndex(7)
+            compose.onNodeWithText(label(R.string.run_photos)).performScrollTo().performClick()
+            waitFor(hasText(app.getString(R.string.run_photo_used, 1)))
+            compose.onNodeWithText(label(R.string.history_open)).performScrollTo().performClick()
+            waitFor(rendered)
+            compose.onNodeWithText(label(R.string.scale_note)).assertIsDisplayed()
         } finally {
             db.close()
         }

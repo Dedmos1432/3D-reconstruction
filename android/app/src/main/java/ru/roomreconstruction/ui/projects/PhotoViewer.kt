@@ -62,7 +62,7 @@ internal fun PhotoTile(
 }
 
 @Composable
-private fun PhotoImage(
+internal fun PhotoImage(
     id: String,
     viewModel: ProjectDetailsViewModel,
     modifier: Modifier,

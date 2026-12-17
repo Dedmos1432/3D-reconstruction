@@ -1,15 +1,39 @@
 package ru.roomreconstruction.data.local
 
 import androidx.room.Dao
+import androidx.room.Embedded
 import androidx.room.Insert
+import androidx.room.Relation
+import kotlinx.coroutines.flow.Flow
 import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Update
 import ru.roomreconstruction.domain.RunStage
 import ru.roomreconstruction.domain.RunStatus
 
+internal data class RunHistoryRow(
+    @Embedded val run: ReconstructionRunEntity,
+    val modelId: String?,
+    @Relation(parentColumn = "id", entityColumn = "runId")
+    val photos: List<RunPhotoCrossRef>,
+)
+
 @Dao
 internal abstract class RunDao {
+    @Transaction
+    @Query(
+        """SELECT r.*, m.id AS modelId FROM reconstruction_runs r
+           LEFT JOIN reconstruction_models m ON r.id = m.runId AND r.status = 'READY'
+           WHERE r.projectId = :project ORDER BY r.createdAt DESC, r.id DESC""",
+    )
+    abstract fun history(project: String): Flow<List<RunHistoryRow>>
+
+    @Query(
+        """SELECT m.* FROM reconstruction_models m JOIN reconstruction_runs r ON m.runId = r.id
+           WHERE r.projectId = :project AND r.id = :run AND r.status = 'READY'""",
+    )
+    abstract suspend fun registered(project: String, run: String): ReconstructionModelEntity?
+
     @Query("SELECT * FROM reconstruction_runs WHERE status IN ('QUEUED','PROCESSING')")
     abstract suspend fun pending(): List<ReconstructionRunEntity>
 
@@ -69,6 +93,7 @@ internal abstract class RunDao {
         report: Map<String, String?>,
         error: String?,
         path: String? = null,
+        checksum: String? = null,
     ): Boolean {
         val run = find(projectId, runId) ?: return false
         if (run.status == RunStatus.ERROR || run.status == RunStatus.READY) return false
@@ -77,7 +102,7 @@ internal abstract class RunDao {
         if (error == null) {
             check(run.status == RunStatus.PROCESSING && run.currentStage == RunStage.SAVING)
             check(report.keys == rows.map { it.photoId }.toSet() && report.values.count { it == null } >= 3)
-            insertModel(ReconstructionModelEntity(run.id, run.id, checkNotNull(path)))
+            insertModel(ReconstructionModelEntity(run.id, run.id, checkNotNull(path), checksum))
         }
         updateSet(rows.map { row ->
             val reason = if (report.containsKey(row.photoId)) report[row.photoId] else checkNotNull(error)

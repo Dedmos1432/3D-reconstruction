@@ -34,11 +34,14 @@ internal fun ProjectDetailsScreen(
     viewModel: ProjectDetailsViewModel,
     onBack: () -> Unit,
     onDelete: (Project) -> Unit,
+    onOpenModel: (String, String) -> Unit,
 ) {
     val state by viewModel.details.collectAsStateWithLifecycle()
     val excluded by viewModel.excluded.collectAsStateWithLifecycle()
     val report by viewModel.importing.collectAsStateWithLifecycle()
     val failed by viewModel.inclusionError.collectAsStateWithLifecycle()
+    val historyState by viewModel.history.collectAsStateWithLifecycle()
+    val history = (historyState as? LoadState.Content)?.value.orEmpty()
     val details = (state as? LoadState.Content)?.value
     val excludedPhotos = (excluded as? LoadState.Content)?.value.orEmpty()
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
@@ -100,7 +103,29 @@ internal fun ProjectDetailsScreen(
                                 PhotoTile(item.id, index, viewModel) { selected = item.id }
                             }
                             item(span = { GridItemSpan(maxLineSpan) }) {
-                                ReconstructionSections(details, report.busy, viewModel)
+                                ReconstructionSections(details, report.busy, viewModel) {
+                                    onOpenModel(details.project.id, it)
+                                }
+                            }
+                            if (historyState is LoadState.ReadError) {
+                                item(span = { GridItemSpan(maxLineSpan) }) {
+                                    Text(stringResource(R.string.projects_read_error))
+                                }
+                            }
+                            if (history.isNotEmpty()) {
+                                item(span = { GridItemSpan(maxLineSpan) }) {
+                                    Text(
+                                        stringResource(R.string.run_history),
+                                        Modifier.padding(top = 10.dp),
+                                        style = MaterialTheme.typography.titleLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                                items(history, key = { it.run.id }, span = { GridItemSpan(maxLineSpan) }) { entry ->
+                                    RunHistoryCard(entry, viewModel) {
+                                        onOpenModel(details.project.id, entry.run.id)
+                                    }
+                                }
                             }
                         }
                     }
@@ -185,7 +210,12 @@ private fun PhotoHeader(
 }
 
 @Composable
-private fun ReconstructionSections(details: ProjectDetails, importing: Boolean, viewModel: ProjectDetailsViewModel) {
+private fun ReconstructionSections(
+    details: ProjectDetails,
+    importing: Boolean,
+    viewModel: ProjectDetailsViewModel,
+    open: (String) -> Unit,
+) {
     val context = LocalContext.current
     val starting by viewModel.isStarting.collectAsStateWithLifecycle()
     val launchError by viewModel.launchError.collectAsStateWithLifecycle()
@@ -226,14 +256,17 @@ private fun ReconstructionSections(details: ProjectDetails, importing: Boolean, 
                 Text(stringResource(R.string.enough_photos))
             }
         }
-        ProjectSection(R.drawable.ic_cube, R.string.model, R.string.open_model) {
+        ProjectSection(
+            R.drawable.ic_cube, R.string.model, R.string.open_model,
+            enabled = details.latestModel != null,
+            onClick = { details.latestModel?.let { open(it.runId) } },
+        ) {
             val message = when (details.latestModel?.runId) {
                 null -> R.string.no_model
                 run?.id -> R.string.has_model
                 else -> R.string.previous_model
             }
             Text(stringResource(message))
-            if (details.latestModel != null) Text(stringResource(R.string.model_preview_pending))
         }
     }
 }
@@ -282,7 +315,7 @@ private fun ProjectSection(
 }
 
 @StringRes
-private fun RunStage.label(): Int = when (this) {
+internal fun RunStage.label(): Int = when (this) {
     RunStage.PREPARATION -> R.string.preparation
     RunStage.MATCHING -> R.string.matching
     RunStage.SFM -> R.string.sfm

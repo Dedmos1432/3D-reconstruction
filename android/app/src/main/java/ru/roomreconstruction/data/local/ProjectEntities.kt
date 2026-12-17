@@ -64,6 +64,7 @@ internal data class ReconstructionModelEntity(
     @PrimaryKey val id: String,
     val runId: String,
     val filePath: String,
+    val sha256: String? = null,
 )
 
 // Оба внешних ключа разделяют projectId. SQLite проверяет принадлежность и при UPDATE.
