@@ -8,6 +8,7 @@ from pathlib import Path
 from threading import Lock
 from uuid import uuid4
 
+from ..jpeg import MAX_PHOTOS, same_bytes
 from .models import PhotoInput, PipelineError, RunConfig
 from .preprocessing import prepare
 
@@ -35,16 +36,24 @@ def _prepare_inputs(photos: Iterable[PhotoInput], root: Path, config: RunConfig)
     images = []
     hashes = {}
     for index, photo in enumerate(photos, start=1):
+        if index > MAX_PHOTOS:
+            raise PipelineError(
+                "too_many_images",
+                "В серии больше 80 снимков.",
+                "Исключите лишние фотографии.",
+            )
         image = prepare(photo, f"p{index:06d}", root, config)
-        previous = hashes.get(image["sha256"])
-        if previous is not None:
+        matches = hashes.setdefault(image["sha256"], [])
+        for previous in matches:
+            if not same_bytes(root / image["original"], root / previous["original"]):
+                continue
             raise PipelineError(
                 "duplicate_input",
                 "В наборе повторяется снимок.",
                 "Оставьте одну копию и добавьте другой ракурс.",
-                photos=[previous, image["name"]],
+                photos=[previous["name"], image["name"]],
             )
-        hashes[image["sha256"]] = image["name"]
+        matches.append(image)
         images.append(image)
     if len(images) < 3:
         raise PipelineError(

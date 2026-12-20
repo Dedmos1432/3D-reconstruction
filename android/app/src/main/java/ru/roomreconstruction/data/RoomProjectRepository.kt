@@ -2,6 +2,8 @@ package ru.roomreconstruction.data
 
 import java.io.DataInputStream
 import java.io.File
+import java.io.IOException
+import java.io.OutputStream
 import java.security.DigestOutputStream
 import java.security.MessageDigest
 import java.util.UUID
@@ -26,7 +28,11 @@ import ru.roomreconstruction.data.local.ProjectDao
 import ru.roomreconstruction.data.local.ProjectDetailsRow
 import ru.roomreconstruction.data.local.ProjectEntity
 import ru.roomreconstruction.data.local.ProjectFiles
+import ru.roomreconstruction.data.remote.ProjectRemote
 import ru.roomreconstruction.domain.CleanupPendingException
+import ru.roomreconstruction.domain.MAX_PHOTOS
+import ru.roomreconstruction.domain.MAX_PHOTO_BYTES
+import ru.roomreconstruction.domain.validProjectName
 import ru.roomreconstruction.domain.Photo
 import ru.roomreconstruction.domain.PhotoException
 import ru.roomreconstruction.domain.PhotoRepository
@@ -43,6 +49,7 @@ import ru.roomreconstruction.domain.ReconstructionRun
 internal class RoomProjectRepository @Inject constructor(
     private val dao: ProjectDao,
     private val files: ProjectFiles,
+    private val remote: ProjectRemote? = null,
 ) : ProjectRepository, PhotoRepository {
     private val writes = Mutex()
     private var recovered = false
@@ -76,18 +83,27 @@ internal class RoomProjectRepository @Inject constructor(
     }.flowOn(Dispatchers.IO)
 
     override suspend fun create(project: Project) = withContext(Dispatchers.IO) {
+        require(validProjectName(project.name))
         writes.withLock {
             recoverIfNeeded()
             withContext(NonCancellable) {
                 files.create(project.id)
                 try {
-                    dao.insert(ProjectEntity(project.id, project.name))
+                    dao.insert(ProjectEntity(project.id, project.name.trim()))
                 } catch (error: Exception) {
                     files.remove(files.directory(project.id))
                     throw error
                 }
             }
         }
+        try {
+            remote?.ensure(project)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            // Создание на телефоне не зависит от связи. Перед отправкой снова проверяем проект.
+        }
+        Unit
     }
 
     override fun observeExcluded(projectId: String): Flow<List<Photo>> =
@@ -99,13 +115,24 @@ internal class RoomProjectRepository @Inject constructor(
         withContext(Dispatchers.IO) {
             writes.withLock {
                 recoverIfNeeded()
+                val photo = checkNotNull(dao.photo(projectId, photoId))
+                if (photo.isIncluded == included) return@withLock
                 if (included) {
-                    val photo = checkNotNull(dao.photo(projectId, photoId))
+                    checkSpace(projectId)
                     val digest = MessageDigest.getInstance("SHA-256")
                     files.photoFile(projectId, photo.filePath).forEachBlock { buffer, count ->
                         digest.update(buffer, 0, count)
                     }
                     check(digest.digest().toHexString() == photo.contentHash)
+                    val file = files.photoFile(projectId, photo.filePath)
+                    JpegImages.validate(file)
+                    upload(projectId, photo.id, file)?.let { check(it == photo.id) }
+                } else {
+                    try {
+                        remote?.exclude(projectId, photoId)
+                    } catch (_: IOException) {
+                        // Состав следующего запуска берётся из Room даже при отсутствии сети.
+                    }
                 }
                 check(dao.setIncluded(projectId, photoId, included) == 1)
             }
@@ -129,6 +156,18 @@ internal class RoomProjectRepository @Inject constructor(
             }
         }
 
+    private suspend fun checkSpace(projectId: String) {
+        if (dao.includedCount(projectId) >= MAX_PHOTOS) throw PhotoException(PhotoResult.FULL)
+    }
+
+    private suspend fun upload(projectId: String, id: String, file: File): String? {
+        if (remote == null) return id
+        val name = dao.projectName(projectId)
+        // Старые названия, выходящие за новые границы, не меняем автоматически.
+        if (!validProjectName(name)) return null
+        return remote.upload(Project(projectId, name), id, file, dao.excludedIds(projectId))
+    }
+
     private suspend fun savePhoto(projectId: String, source: PhotoSource): PhotoResult {
         val id = UUID.randomUUID().toString()
         val path = "photos/$id.jpg"
@@ -142,32 +181,47 @@ internal class RoomProjectRepository @Inject constructor(
         try {
             original.outputStream().use { output ->
                 val hashed = DigestOutputStream(output, digest)
-                source.writeTo(hashed)
+                val limited = LimitedPhotoOutput(hashed)
+                try {
+                    source.writeTo(limited)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    // CameraX оборачивает ошибку записи в ImageCaptureException.
+                    if (limited.exceeded) throw PhotoException(PhotoResult.TOO_LARGE)
+                    throw error
+                }
                 hashed.flush()
                 output.fd.sync()
             }
+            val image = JpegImages.validate(original)
             val hash = digest.digest().toHexString()
             val existing = dao.findByHash(projectId, hash)
             if (existing != null) {
                 val stored = files.photoFile(projectId, existing.filePath)
                 if (!original.sameBytes(stored)) return PhotoResult.CONFLICT
                 if (existing.isIncluded) return PhotoResult.DUPLICATE
+                checkSpace(projectId)
+                val key = upload(projectId, existing.id, original)
+                check(key == null || key == existing.id)
                 check(dao.setIncluded(projectId, existing.id, true) == 1)
-                return PhotoResult.RESTORED
+                return if (key == null) PhotoResult.LOCAL_ONLY else PhotoResult.RESTORED
             }
 
+            checkSpace(projectId)
             thumbnailCreated = thumbnail.createNewFile()
             check(thumbnailCreated)
-            val image = JpegImages.createThumbnail(original, thumbnail)
+            JpegImages.createThumbnail(original, thumbnail, image)
+            val key = upload(projectId, id, original)
             currentCoroutineContext().ensureActive()
             // Отмена не должна удалить файлы уже зарегистрированной строки.
             withContext(NonCancellable) {
                 dao.insertPhoto(
-                    PhotoEntity(id, projectId, path, previewPath, image.width, image.height, image.orientation, hash),
+                    PhotoEntity(key ?: id, projectId, path, previewPath, image.width, image.height, image.orientation, hash),
                 )
                 saved = true
             }
-            return PhotoResult.ADDED
+            return if (key == null) PhotoResult.LOCAL_ONLY else PhotoResult.ADDED
         } finally {
             if (!saved) {
                 original.delete()
@@ -200,6 +254,31 @@ internal class RoomProjectRepository @Inject constructor(
                 }
             }
         }
+    }
+}
+
+private class LimitedPhotoOutput(private val output: OutputStream) : OutputStream() {
+    private var size = 0L
+    var exceeded = false
+        private set
+
+    private fun checkLimit(length: Int) {
+        if (size + length > MAX_PHOTO_BYTES) {
+            exceeded = true
+            throw IOException("Превышен размер снимка.")
+        }
+    }
+
+    override fun write(bytes: ByteArray, offset: Int, length: Int) {
+        checkLimit(length)
+        output.write(bytes, offset, length)
+        size += length
+    }
+
+    override fun write(value: Int) {
+        checkLimit(1)
+        output.write(value)
+        size++
     }
 }
 

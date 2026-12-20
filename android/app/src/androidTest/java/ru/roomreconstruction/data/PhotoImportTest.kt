@@ -22,6 +22,7 @@ import org.junit.runner.RunWith
 import ru.roomreconstruction.data.local.ProjectDatabase
 import ru.roomreconstruction.data.local.ProjectFiles
 import ru.roomreconstruction.domain.ImportPhotosUseCase
+import ru.roomreconstruction.domain.PhotoException
 import ru.roomreconstruction.domain.PhotoResult
 import ru.roomreconstruction.domain.PhotoSource
 import ru.roomreconstruction.domain.Project
@@ -60,8 +61,10 @@ class PhotoImportTest {
         name: String,
         color: Int = Color.RED,
         format: Bitmap.CompressFormat = Bitmap.CompressFormat.JPEG,
+        width: Int = 960,
+        height: Int = 640,
     ): File {
-        val bitmap = Bitmap.createBitmap(96, 64, Bitmap.Config.ARGB_8888)
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         bitmap.eraseColor(color)
         val file = File(root, name)
         file.outputStream().use { assertTrue(bitmap.compress(format, 94, it)) }
@@ -92,18 +95,18 @@ class PhotoImportTest {
         open()
         val id = details().photos.single().id
         val row = dao.photo("a", id)!!
-        assertEquals(96, row.width)
-        assertEquals(64, row.height)
+        assertEquals(960, row.width)
+        assertEquals(640, row.height)
         assertEquals(6, row.orientation)
         assertEquals(MessageDigest.getInstance("SHA-256").digest(bytes).toHexString(), row.contentHash)
         assertArrayEquals(bytes, file.readBytes())
         assertArrayEquals(bytes, files.photoFile("a", row.filePath).readBytes())
         val thumb = BitmapFactory.decodeFile(files.photoFile("a", row.thumbnailPath).path)
-        assertEquals(64, thumb.width)
-        assertEquals(96, thumb.height)
+        assertEquals(160, thumb.width)
+        assertEquals(240, thumb.height)
         val preview = PhotoImageLoader(dao, files).load("a", id, false)!!
-        assertEquals(64, preview.width)
-        assertEquals(96, preview.height)
+        assertEquals(640, preview.width)
+        assertEquals(960, preview.height)
         assertFileCounts(1)
     }
 
@@ -136,11 +139,71 @@ class PhotoImportTest {
         )
         assertFileCounts(2)
         assertEquals(2, details().photos.size)
-        assertTrue(details().photos.all { it.orientation == null })
+        assertTrue(details().photos.all { it.orientation == 1 })
         assertEquals(1, details().missingPhotos)
         assertEquals(PhotoResult.ADDED, repository.importPhoto("a", image("3.jpg", Color.GREEN).source()))
         assertEquals(0, details().missingPhotos)
         assertNull(details().latestRun)
+    }
+
+    @Test
+    fun boundsAndExifAreCheckedBeforeRegistration() = runBlocking {
+        val badExif = image("orientation.jpg")
+        ExifInterface(badExif).apply {
+            setAttribute(ExifInterface.TAG_ORIENTATION, "9")
+            saveAttributes()
+        }
+        val zeroExif = image("zero.jpg")
+        ExifInterface(zeroExif).apply {
+            setAttribute(ExifInterface.TAG_ORIENTATION, "0")
+            saveAttributes()
+        }
+        val oversized = PhotoSource { output ->
+            val block = ByteArray(65536)
+            repeat(400) { output.write(block) }
+            output.write(0)
+        }
+        val results = ImportPhotosUseCase(repository)(
+            "a",
+            listOf(
+                image("short.jpg", width = 479).source(),
+                image("limit.jpg", width = 480, height = 480).source(),
+                badExif.source(),
+                zeroExif.source(),
+                oversized,
+            ),
+        ).toList()
+        assertEquals(
+            listOf(
+                PhotoResult.INVALID_DIMENSIONS, PhotoResult.ADDED,
+                PhotoResult.INVALID_ORIENTATION, PhotoResult.INVALID_ORIENTATION, PhotoResult.TOO_LARGE,
+            ),
+            results,
+        )
+        assertFileCounts(1)
+    }
+
+    @Test
+    fun capacityAlsoAppliesToRestoringAnExcludedPhoto() = runBlocking {
+        for (index in 1..80) {
+            val file = image("$index.jpg", Color.rgb(index * 3, 0, 0), width = 480, height = 480)
+            assertEquals(PhotoResult.ADDED, repository.importPhoto("a", file.source()))
+        }
+        val first = details().photos.first().id
+        assertTrue(details().canReconstruct)
+        val replacement = image("81.jpg", Color.GREEN).source()
+        assertEquals(PhotoResult.FULL, repository.importPhoto("a", replacement))
+        assertFileCounts(80)
+        repository.setIncluded("a", first, false)
+        assertEquals(PhotoResult.ADDED, repository.importPhoto("a", replacement))
+        val error = runCatching { repository.setIncluded("a", first, true) }.exceptionOrNull()
+        assertEquals(PhotoResult.FULL, (error as PhotoException).reason)
+        val source = files.photoFile("a", dao.photo("a", first)!!.filePath).source()
+        assertEquals(PhotoResult.FULL, repository.importPhoto("a", source))
+        repository.setIncluded("a", details().photos.first().id, false)
+        assertEquals(PhotoResult.RESTORED, repository.importPhoto("a", source))
+        assertEquals(80, details().photos.size)
+        assertFileCounts(81)
     }
 
     @Test

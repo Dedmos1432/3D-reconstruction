@@ -57,11 +57,13 @@ class ProjectsViewModelTest {
     }
 
     @Test
-    fun blankNameNeverReachesStorage() = runTest {
-        for (name in listOf("", "   ", "\t\n", "\u00A0")) {
+    fun invalidNameNeverReachesStorage() = runTest {
+        for (name in listOf("", "   ", "\t\n", "\u00A0", "А\tБ", "\nЗал", "Зал\r", "А\u0085", "а\u2028б", "я".repeat(101))) {
             assertTrue(runCatching { create(name) }.exceptionOrNull() is IllegalArgumentException)
         }
         assertTrue(repository.rows.value.isEmpty())
+        val limit = "я".repeat(99) + "🏠"
+        assertEquals(limit, create("  $limit  ").name)
     }
 
     @Test

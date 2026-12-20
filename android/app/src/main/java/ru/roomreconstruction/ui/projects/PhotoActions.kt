@@ -3,6 +3,7 @@ package ru.roomreconstruction.ui.projects
 import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts.PickMultipleVisualMedia
@@ -11,7 +12,7 @@ import androidx.activity.result.contract.ActivityResultContracts.RequestPermissi
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -31,7 +32,7 @@ internal fun PhotoActions(
     viewModel: ProjectDetailsViewModel,
     count: Int,
     report: ImportState,
-    inclusionError: Boolean,
+    @StringRes inclusionError: Int?,
     content: @Composable (onAdd: () -> Unit) -> Unit,
 ) {
     val context = LocalContext.current
@@ -46,6 +47,43 @@ internal fun PhotoActions(
     fun hasPermission() = ContextCompat.checkSelfPermission(
         context, Manifest.permission.CAMERA,
     ) == PackageManager.PERMISSION_GRANTED
+
+    fun openSource(useCamera: Boolean) {
+        if (useCamera) {
+            if (hasPermission()) camera = true else permission.launch(Manifest.permission.CAMERA)
+            return
+        }
+        try {
+            picker.launch(
+                PickVisualMediaRequest.Builder()
+                    .setMediaType(PickVisualMedia.ImageOnly)
+                    .setOrderedSelection(true)
+                    .build(),
+            )
+        } catch (_: ActivityNotFoundException) {
+            dialog = SourceDialog.NO_PICKER
+        } catch (_: SecurityException) {
+            dialog = SourceDialog.NO_PICKER
+        }
+    }
+
+    // Сначала показываем, куда уйдут оригиналы. Без сети доступна локальная копия.
+    var pendingCamera by rememberSaveable { mutableStateOf(false) }
+    val networkPermission = rememberLauncherForActivityResult(RequestPermission()) {
+        openSource(pendingCamera)
+    }
+    fun selectSource(useCamera: Boolean) {
+        val firstChoice = dialog == SourceDialog.CHOICE
+        dialog = null
+        if (firstChoice && Build.VERSION.SDK_INT >= 37 &&
+            context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingCamera = useCamera
+            networkPermission.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+        } else {
+            openSource(useCamera)
+        }
+    }
 
     if (camera && hasPermission()) {
         CameraScreen(
@@ -80,10 +118,7 @@ internal fun PhotoActions(
                     }))
                     if (source == SourceDialog.CHOICE) {
                         FilledTonalButton(
-                            onClick = {
-                                dialog = null
-                                if (hasPermission()) camera = true else permission.launch(Manifest.permission.CAMERA)
-                            },
+                            onClick = { selectSource(useCamera = true) },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Icon(painterResource(R.drawable.ic_camera), null)
@@ -93,16 +128,7 @@ internal fun PhotoActions(
                     }
                     if (source != SourceDialog.NO_PICKER) {
                         FilledTonalButton(
-                            onClick = {
-                                dialog = null
-                                try {
-                                    picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly))
-                                } catch (_: ActivityNotFoundException) {
-                                    dialog = SourceDialog.NO_PICKER
-                                } catch (_: SecurityException) {
-                                    dialog = SourceDialog.NO_PICKER
-                                }
-                            },
+                            onClick = { selectSource(useCamera = false) },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Icon(painterResource(R.drawable.ic_photos), null)
@@ -117,21 +143,21 @@ internal fun PhotoActions(
             },
         )
     }
-    if (inclusionError || (!report.busy && (report.failures.isNotEmpty() || report.restored > 0))) {
+    if (inclusionError != null || (!report.busy && report.outcomes.isNotEmpty())) {
         AlertDialog(
             onDismissRequest = viewModel::dismissReport,
-            title = { Text(stringResource(if (inclusionError) R.string.update_failed else R.string.import_title)) },
+            title = { Text(stringResource(if (inclusionError != null) R.string.update_failed else R.string.import_title)) },
             text = {
-                if (inclusionError) {
-                    Text(stringResource(R.string.update_error))
+                if (inclusionError != null) {
+                    Text(stringResource(inclusionError))
                 } else {
                     LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         item {
                             Text(stringResource(R.string.import_result, report.accepted, report.total))
                             if (report.restored > 0) Text(stringResource(R.string.restored, report.restored))
                         }
-                        items(report.failures.toList()) { (index, failure) ->
-                            Text(stringResource(R.string.file_problem, index, stringResource(failure.message())))
+                        itemsIndexed(report.outcomes) { index, result ->
+                            Text(stringResource(R.string.file_result, index + 1, stringResource(result.message())))
                         }
                     }
                 }
@@ -153,5 +179,12 @@ internal fun PhotoResult.message(): Int = when (this) {
     PhotoResult.STORAGE_ERROR -> R.string.storage_error
     PhotoResult.CONFLICT -> R.string.hash_conflict
     PhotoResult.CAMERA_ERROR -> R.string.capture_error
-    PhotoResult.ADDED, PhotoResult.RESTORED -> R.string.capture_saved
+    PhotoResult.ADDED -> R.string.photo_added
+    PhotoResult.RESTORED -> R.string.photo_restored
+    PhotoResult.LOCAL_ONLY -> R.string.photo_local
+    PhotoResult.TOO_LARGE -> R.string.photo_too_large
+    PhotoResult.INVALID_DIMENSIONS -> R.string.photo_dimensions
+    PhotoResult.INVALID_ORIENTATION -> R.string.photo_orientation
+    PhotoResult.FULL -> R.string.photo_limit
+    PhotoResult.SERVER_ERROR -> R.string.photo_server_error
 }

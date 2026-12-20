@@ -96,8 +96,8 @@ internal fun CameraScreen(
             if (!ready || report.busy) CircularProgressIndicator(color = Color.White)
             val result = when {
                 report.busy -> R.string.saving_photo
-                report.failures.isNotEmpty() -> report.failures.values.first().message()
-                report.accepted > 0 -> R.string.capture_saved
+                report.outcomes.lastOrNull() == PhotoResult.ADDED -> R.string.capture_saved
+                report.outcomes.isNotEmpty() -> report.outcomes.last().message()
                 else -> R.string.capture_hint
             }
             Text(

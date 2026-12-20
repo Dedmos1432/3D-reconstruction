@@ -18,6 +18,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
 import ru.roomreconstruction.R
+import ru.roomreconstruction.domain.validProjectName
 
 @Composable
 internal fun ProjectDialogContent(state: ProjectDialog, onConfirm: (String) -> Unit, onDismiss: () -> Unit) {
@@ -33,7 +34,7 @@ internal fun ProjectDialogContent(state: ProjectDialog, onConfirm: (String) -> U
     }
 
     var name by rememberSaveable { mutableStateOf("") }
-    val canConfirm = !state.busy && (target != null || name.isNotBlank())
+    val canConfirm = !state.busy && (target != null || validProjectName(name))
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(if (target == null) R.string.new_project else R.string.delete_title)) },
@@ -42,7 +43,7 @@ internal fun ProjectDialogContent(state: ProjectDialog, onConfirm: (String) -> U
                 if (target == null) {
                     val focus = remember { FocusRequester() }
                     LaunchedEffect(Unit) { focus.requestFocus() }
-                    val invalid = name.isNotEmpty() && name.isBlank()
+                    val invalid = name.isNotEmpty() && !validProjectName(name)
                     OutlinedTextField(
                         value = name,
                         onValueChange = { name = it },

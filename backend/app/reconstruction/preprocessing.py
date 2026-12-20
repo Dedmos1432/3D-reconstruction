@@ -1,12 +1,11 @@
-import hashlib
 import math
-import shutil
 from contextlib import nullcontext
 from pathlib import Path
 from struct import error as StructError
 
 from PIL import Image, ImageOps
 
+from ..jpeg import copy_original, read_jpeg
 from .models import PhotoInput, PipelineError, RunConfig
 
 
@@ -26,8 +25,11 @@ def prepare(photo: PhotoInput, photo_id: str, root: Path, config: RunConfig) -> 
     source = photo.source
     try:
         stream = source.open("rb") if isinstance(source, Path) else nullcontext(source)
-        with stream as incoming, original.open("xb") as output:
-            shutil.copyfileobj(incoming, output)
+        with stream as incoming:
+            digest = copy_original(incoming, original)
+    except PipelineError as exc:
+        exc.error["details"]["photo"] = photo.name
+        raise
     except OSError as exc:
         raise PipelineError(
             "copy_failed",
@@ -37,15 +39,17 @@ def prepare(photo: PhotoInput, photo_id: str, root: Path, config: RunConfig) -> 
         ) from exc
 
     try:
-        with Image.open(original, formats=["JPEG"]) as image:
-            image.load()
+        with read_jpeg(original) as image:
             exif = image.getexif()
-            orientation = exif.get(274)
+            orientation = exif.get(274, 1)
             info = exif.get_ifd(34665) if 34665 in exif else exif
             focal35 = _number(info.get(41989))
             focal_mm = _number(info.get(37386))
             original_size = image.size
             pixels = ImageOps.exif_transpose(image).convert("RGB")
+    except PipelineError as exc:
+        exc.error["details"]["photo"] = photo.name
+        raise
     except (
         OSError,
         ValueError,
@@ -69,8 +73,6 @@ def prepare(photo: PhotoInput, photo_id: str, root: Path, config: RunConfig) -> 
     width, height = pixels.size
     pixels.thumbnail((384, 384), Image.Resampling.LANCZOS)
     pixels.save(thumbnail, quality=88)
-    with original.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
     return {
         "id": photo_id,
         "name": photo.name,
@@ -79,7 +81,7 @@ def prepare(photo: PhotoInput, photo_id: str, root: Path, config: RunConfig) -> 
         "working": working.relative_to(root).as_posix(),
         "thumbnail": thumbnail.relative_to(root).as_posix(),
         "original_size": list(original_size),
-        "orientation": orientation if orientation in range(1, 9) else None,
+        "orientation": orientation,
         "width": width,
         "height": height,
         "focal_mm": focal_mm,

@@ -11,9 +11,8 @@ from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread
 from typing import BinaryIO
 
-from PIL import Image
-
-from .reconstruction.models import PhotoInput, RunConfig
+from .jpeg import MAX_PHOTOS, copy_original, read_jpeg, same_bytes
+from .reconstruction.models import PhotoInput, PipelineError, RunConfig
 from .reconstruction.pipeline import current_stage, process_run, save_json
 
 logger = logging.getLogger(__name__)
@@ -59,22 +58,13 @@ def read_json(path: Path):
 
 
 def store_jpeg(stream: BinaryIO, target: Path) -> str:
-    digest = hashlib.sha256()
-    with target.open("xb") as output:
-        while chunk := stream.read(1024 * 1024):
-            output.write(chunk)
-            digest.update(chunk)
     try:
-        with Image.open(target, formats=["JPEG"]) as image:
-            image.load()
-    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
-        raise JobError(
-            422,
-            "invalid_jpeg",
-            "Файл не удалось прочитать как JPEG.",
-            "Проверьте формат и целостность фотографий.",
-        ) from exc
-    return digest.hexdigest()
+        digest = copy_original(stream, target)
+        read_jpeg(target).close()
+        return digest
+    except PipelineError as exc:
+        error = exc.error
+        raise JobError(422, error["code"], error["message"], error["action"]) from exc
 
 
 def failure_report(status: dict, error: dict):
@@ -174,27 +164,36 @@ class JobQueue:
     ):
         for key in (project, run, *ids):
             check_id(key)
-        if len(ids) < 3 or len(ids) != len(files) or len(set(ids)) != len(ids):
+        if (
+            not 3 <= len(ids) <= MAX_PHOTOS
+            or len(ids) != len(files)
+            or len(set(ids)) != len(ids)
+        ):
             raise JobError(
                 422,
                 "invalid_set",
                 "Неверный состав запуска.",
-                "Передайте минимум три фото и уникальный идентификатор каждого снимка.",
+                "Передайте от 3 до 80 разных снимков с уникальными идентификаторами.",
             )
         with TemporaryDirectory(dir=self.root.parent) as temporary:
             incoming = Path(temporary) / run
             inputs = incoming / "inputs"
             inputs.mkdir(parents=True)
-            hashes = [
-                store_jpeg(file, inputs / f"{i}.jpg") for i, file in enumerate(files)
-            ]
-            if len(set(hashes)) != len(hashes):
-                raise JobError(
-                    422,
-                    "duplicate_input",
-                    "Снимки повторяются.",
-                    "Добавьте другие ракурсы.",
-                )
+            hashes = []
+            seen: dict[str, list[Path]] = {}
+            for i, file in enumerate(files):
+                path = inputs / f"{i}.jpg"
+                digest = store_jpeg(file, path)
+                matches = seen.setdefault(digest, [])
+                if any(same_bytes(path, other) for other in matches):
+                    raise JobError(
+                        422,
+                        "duplicate_input",
+                        "Снимки повторяются.",
+                        "Добавьте другие ракурсы.",
+                    )
+                matches.append(path)
+                hashes.append(digest)
             manifest = {
                 "projectId": project,
                 "runId": run,

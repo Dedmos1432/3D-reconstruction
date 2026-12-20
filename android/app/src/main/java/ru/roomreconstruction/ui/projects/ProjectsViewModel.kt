@@ -20,6 +20,7 @@ import ru.roomreconstruction.domain.CleanupPendingException
 import ru.roomreconstruction.domain.CreateProjectUseCase
 import ru.roomreconstruction.domain.Project
 import ru.roomreconstruction.domain.ProjectRepository
+import ru.roomreconstruction.domain.validProjectName
 
 sealed interface LoadState<out T> {
     data object Loading : LoadState<Nothing>
@@ -74,7 +75,7 @@ class ProjectsViewModel @Inject constructor(
     fun confirm(name: String) {
         val state = currentDialog.value ?: return
         val target = state.deletionTarget
-        if (state.busy || state.error == DialogError.CLEANUP || (target == null && name.isBlank())) return
+        if (state.busy || state.error == DialogError.CLEANUP || (target == null && !validProjectName(name))) return
         currentDialog.value = state.copy(busy = true, error = null)
         viewModelScope.launch {
             try {

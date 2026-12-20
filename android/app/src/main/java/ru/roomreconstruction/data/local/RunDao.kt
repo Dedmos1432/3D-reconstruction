@@ -8,6 +8,8 @@ import kotlinx.coroutines.flow.Flow
 import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Update
+import ru.roomreconstruction.domain.MAX_PHOTOS
+import ru.roomreconstruction.domain.MIN_PHOTOS
 import ru.roomreconstruction.domain.RunStage
 import ru.roomreconstruction.domain.RunStatus
 
@@ -53,7 +55,7 @@ internal abstract class RunDao {
     open suspend fun create(run: ReconstructionRunEntity) {
         require(run.status == RunStatus.QUEUED && run.currentStage == null)
         val ids = included(run.projectId)
-        check(ids.size >= 3)
+        check(ids.size in MIN_PHOTOS..MAX_PHOTOS)
         insertRun(run)
         insertSet(ids.map { RunPhotoCrossRef(run.id, it, run.projectId) })
     }

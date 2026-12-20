@@ -19,6 +19,7 @@ import ru.roomreconstruction.data.PhotoImageLoader
 import ru.roomreconstruction.domain.ImportPhotosUseCase
 import ru.roomreconstruction.domain.PhotoRepository
 import ru.roomreconstruction.domain.ModelRepository
+import ru.roomreconstruction.domain.PhotoException
 import ru.roomreconstruction.domain.PhotoResult
 import ru.roomreconstruction.domain.PhotoSource
 import ru.roomreconstruction.domain.ProjectRepository
@@ -28,7 +29,7 @@ internal data class ImportState(
     val processed: Int = 0,
     val accepted: Int = 0,
     val restored: Int = 0,
-    val failures: Map<Int, PhotoResult> = emptyMap(),
+    val outcomes: List<PhotoResult> = emptyList(),
 ) {
     val busy get() = processed < total
 
@@ -36,7 +37,7 @@ internal data class ImportState(
         processed = processed + 1,
         accepted = if (result.accepted) accepted + 1 else accepted,
         restored = if (result == PhotoResult.RESTORED) restored + 1 else restored,
-        failures = if (result.accepted) failures else failures + (processed + 1 to result),
+        outcomes = outcomes + result,
     )
 }
 
@@ -57,7 +58,7 @@ internal class ProjectDetailsViewModel @Inject constructor(
     val excluded = observe(photos.observeExcluded(projectId))
     private val currentImport = MutableStateFlow(ImportState())
     val importing = currentImport.asStateFlow()
-    private val updateFailed = MutableStateFlow(false)
+    private val updateFailed = MutableStateFlow<Int?>(null)
     val inclusionError = updateFailed.asStateFlow()
 
     private val starting = MutableStateFlow(false)
@@ -105,7 +106,7 @@ internal class ProjectDetailsViewModel @Inject constructor(
 
     fun dismissReport() {
         if (!currentImport.value.busy) currentImport.value = ImportState()
-        updateFailed.value = false
+        updateFailed.value = null
     }
 
     fun setIncluded(id: String, included: Boolean) {
@@ -114,8 +115,10 @@ internal class ProjectDetailsViewModel @Inject constructor(
                 photos.setIncluded(projectId, id, included)
             } catch (error: CancellationException) {
                 throw error
+            } catch (error: PhotoException) {
+                updateFailed.value = error.reason.message()
             } catch (_: Exception) {
-                updateFailed.value = true
+                updateFailed.value = R.string.update_error
             }
         }
     }

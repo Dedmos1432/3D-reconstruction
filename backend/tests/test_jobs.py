@@ -20,7 +20,7 @@ def form(run="r1", project="project", levels=(20, 90, 190)):
     fields = [("projectId", (None, project)), ("runId", (None, run))]
     for i, level in enumerate(levels):
         stream = BytesIO()
-        Image.new("RGB", (100, 100), (level, 20, 40)).save(stream, "JPEG")
+        Image.new("RGB", (480, 480), (level, 20, 40)).save(stream, "JPEG")
         fields += [
             ("photoIds", (None, f"photo{i}")),
             ("photos", ("image.jpg", stream.getvalue(), "image/jpeg")),

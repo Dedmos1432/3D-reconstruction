@@ -9,6 +9,7 @@ import androidx.exifinterface.media.ExifInterface
 import java.io.DataInputStream
 import java.io.File
 import java.io.IOException
+import ru.roomreconstruction.domain.MAX_PHOTO_BYTES
 import ru.roomreconstruction.domain.PhotoException
 import ru.roomreconstruction.domain.PhotoResult
 
@@ -17,20 +18,35 @@ internal data class ImageMetadata(val width: Int, val height: Int, val orientati
 internal object JpegImages {
     private const val THUMBNAIL_SIZE = 384
 
-    fun createThumbnail(original: File, thumbnail: File): ImageMetadata {
+    fun validate(original: File): ImageMetadata {
         if (original.length() == 0L) throw PhotoException(PhotoResult.EMPTY)
+        if (original.length() > MAX_PHOTO_BYTES) throw PhotoException(PhotoResult.TOO_LARGE)
         checkJpeg(original)
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(original.path, bounds)
         if (bounds.outMimeType != "image/jpeg" || bounds.outWidth <= 0 || bounds.outHeight <= 0) {
             throw PhotoException(PhotoResult.CORRUPT)
         }
+        if (bounds.outWidth !in 480..12_000 || bounds.outHeight !in 480..12_000 ||
+            bounds.outWidth.toLong() * bounds.outHeight > 50_000_000
+        ) throw PhotoException(PhotoResult.INVALID_DIMENSIONS)
         val orientation = try {
-            ExifInterface(original).getAttributeInt(ExifInterface.TAG_ORIENTATION, 0).takeIf { it in 1..8 }
+            val exif = ExifInterface(original)
+            val tag = ExifInterface.TAG_ORIENTATION
+            // ExifInterface подставляет служебный 0, когда в файле нет тега.
+            // У синтетического значения отсутствует положительное смещение в JPEG.
+            val offset = exif.getAttributeRange(tag)?.firstOrNull() ?: -1L
+            if (offset <= 0) 1 else {
+                exif.getAttribute(tag)?.toIntOrNull()?.takeIf { it in 1..8 }
+                    ?: throw PhotoException(PhotoResult.INVALID_ORIENTATION)
+            }
         } catch (_: IOException) {
-            null
+            throw PhotoException(PhotoResult.CORRUPT)
         }
-        val metadata = ImageMetadata(bounds.outWidth, bounds.outHeight, orientation)
+        return ImageMetadata(bounds.outWidth, bounds.outHeight, orientation)
+    }
+
+    fun createThumbnail(original: File, thumbnail: File, metadata: ImageMetadata) {
         val bitmap = decode(original, metadata, THUMBNAIL_SIZE)
         try {
             thumbnail.outputStream().use {
@@ -40,7 +56,6 @@ internal object JpegImages {
         } finally {
             bitmap.recycle()
         }
-        return metadata
     }
 
     // Декодеры могут частично восстановить обрезанный JPEG. Конец вложенной EXIF-миниатюры

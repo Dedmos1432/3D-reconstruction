@@ -85,6 +85,15 @@ internal interface ProjectDao {
     @Insert
     suspend fun insertPhoto(photo: PhotoEntity)
 
+    @Query("SELECT name FROM projects WHERE id = :projectId")
+    suspend fun projectName(projectId: String): String
+
+    @Query("SELECT COUNT(*) FROM photos WHERE projectId = :projectId AND isIncluded = 1")
+    suspend fun includedCount(projectId: String): Int
+
+    @Query("SELECT id FROM photos WHERE projectId = :projectId AND isIncluded = 0")
+    suspend fun excludedIds(projectId: String): List<String>
+
     @Query("SELECT * FROM photos WHERE projectId = :projectId AND contentHash = :hash")
     suspend fun findByHash(projectId: String, hash: String): PhotoEntity?
 

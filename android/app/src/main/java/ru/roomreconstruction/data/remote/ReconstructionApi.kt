@@ -11,9 +11,13 @@ import org.json.JSONObject
 import retrofit2.Response
 import retrofit2.Retrofit
 import retrofit2.http.Body
+import retrofit2.http.Field
+import retrofit2.http.FormUrlEncoded
 import retrofit2.http.GET
 import retrofit2.http.POST
+import retrofit2.http.PUT
 import retrofit2.http.Path
+import retrofit2.http.Query
 import retrofit2.http.Streaming
 import ru.roomreconstruction.BuildConfig
 import ru.roomreconstruction.data.UploadPhoto
@@ -21,6 +25,20 @@ import ru.roomreconstruction.domain.RunStage
 import ru.roomreconstruction.domain.RunStatus
 
 internal interface ReconstructionApi {
+    @PUT("api/projects/{project}")
+    @FormUrlEncoded
+    suspend fun createProject(@Path("project") project: String, @Field("name") name: String): Response<ResponseBody>
+
+    @POST("api/projects/{project}/photos")
+    suspend fun addPhoto(@Path("project") project: String, @Body body: MultipartBody): Response<ResponseBody>
+
+    @PUT("api/projects/{project}/photos/{photo}")
+    suspend fun setIncluded(
+        @Path("project") project: String,
+        @Path("photo") photo: String,
+        @Query("included") included: Boolean,
+    ): Response<ResponseBody>
+
     @POST("api/reconstructions")
     suspend fun submit(@Body body: MultipartBody): Response<ResponseBody>
 

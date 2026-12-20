@@ -23,6 +23,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import ru.roomreconstruction.R
+import ru.roomreconstruction.domain.MAX_PHOTOS
 import ru.roomreconstruction.domain.Photo
 import ru.roomreconstruction.domain.Project
 import ru.roomreconstruction.domain.ProjectDetails
@@ -229,7 +230,7 @@ private fun ReconstructionSections(
             R.drawable.ic_scan,
             R.string.reconstruction,
             if (run?.status == RunStatus.ERROR) R.string.retry_model else R.string.build_model,
-            enabled = !active && !starting && !importing && details.missingPhotos == 0,
+            enabled = !active && !starting && !importing && details.canReconstruct,
             onClick = {
                 if (Build.VERSION.SDK_INT >= 37 &&
                     context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED
@@ -252,6 +253,8 @@ private fun ReconstructionSections(
             launchError?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
             if (!active && details.missingPhotos > 0) {
                 Text(photoQuantity(R.plurals.missing_photos, details.missingPhotos))
+            } else if (details.photos.size > MAX_PHOTOS) {
+                Text(stringResource(R.string.photo_limit))
             } else if (!active && run == null) {
                 Text(stringResource(R.string.enough_photos))
             }

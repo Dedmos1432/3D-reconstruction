@@ -40,7 +40,7 @@ class SfmApiTests(IsolatedAsyncioTestCase):
     )
     async def test_real_jpegs_to_embedded_model_with_unregistered_view(self):
         blank = BytesIO()
-        Image.new("L", (128, 128)).save(blank, "JPEG")
+        Image.new("L", (480, 480)).save(blank, "JPEG")
         files = [("photos", ("blank.jpg", blank.getvalue(), "image/jpeg"))]
         for path in sorted(Path(os.environ["SFM_TEST_IMAGES"]).iterdir()):
             if path.suffix.lower() in {".jpg", ".jpeg"}:
@@ -114,7 +114,7 @@ class SfmApiTests(IsolatedAsyncioTestCase):
         files = []
         for i in range(3):
             data = BytesIO()
-            Image.new("RGB", (64, 64), (80 * i, 0, 0)).save(data, "JPEG")
+            Image.new("RGB", (480, 480), (80 * i, 0, 0)).save(data, "JPEG")
             files.append(("photos", (f"{i}.jpg", data.getvalue(), "image/jpeg")))
         response = await self.client.post(
             "/sfm", files=files, data={"config": '{"min_inliers":24}'}

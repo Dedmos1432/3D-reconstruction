@@ -36,9 +36,10 @@ fun interface PhotoSource {
 }
 
 enum class PhotoResult {
-    ADDED, RESTORED, DUPLICATE, EMPTY, UNSUPPORTED, CORRUPT, UNREADABLE, STORAGE_ERROR, CONFLICT, CAMERA_ERROR;
+    ADDED, RESTORED, LOCAL_ONLY, DUPLICATE, EMPTY, UNSUPPORTED, CORRUPT, UNREADABLE, STORAGE_ERROR,
+    CONFLICT, CAMERA_ERROR, TOO_LARGE, INVALID_DIMENSIONS, INVALID_ORIENTATION, FULL, SERVER_ERROR;
 
-    val accepted get() = this == ADDED || this == RESTORED
+    val accepted get() = this == ADDED || this == RESTORED || this == LOCAL_ONLY
 }
 
 class PhotoException(val reason: PhotoResult) : Exception()

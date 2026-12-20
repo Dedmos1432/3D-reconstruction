@@ -20,6 +20,8 @@ import org.junit.Test
 import ru.roomreconstruction.MainActivity
 import ru.roomreconstruction.R
 import ru.roomreconstruction.data.RoomProjectRepository
+import ru.roomreconstruction.data.remote.ProjectRemote
+import ru.roomreconstruction.data.remote.ReconstructionApi
 import ru.roomreconstruction.data.local.ProjectDatabase
 import ru.roomreconstruction.data.local.ProjectFiles
 import ru.roomreconstruction.domain.PhotoResult
@@ -95,7 +97,7 @@ class ServerExchangeTest {
         val app = instrumentation.targetContext
         val db = Room.databaseBuilder(app, ProjectDatabase::class.java, "projects.db").build()
         val files = ProjectFiles(File(app.filesDir, "projects"))
-        val repository = RoomProjectRepository(db.projectDao(), files)
+        val repository = RoomProjectRepository(db.projectDao(), files, ProjectRemote(ReconstructionApi.create()))
         val name = "Проверка ${System.nanoTime()}"
         try {
             waitFor(hasText(label(R.string.create_project)) and isEnabled())
@@ -105,6 +107,7 @@ class ServerExchangeTest {
             waitFor(hasText(label(R.string.photos)))
             val project = runBlocking {
                 val id = repository.observeProjects().first().single { it.project.name == name }.project.id
+                val local = RoomProjectRepository(db.projectDao(), files)
                 for (index in 0..3) {
                     val source = PhotoSource.fromStream {
                         val descriptor = instrumentation.uiAutomation.executeShellCommand(
@@ -113,6 +116,22 @@ class ServerExchangeTest {
                         ParcelFileDescriptor.AutoCloseInputStream(descriptor)
                     }
                     assertEquals(PhotoResult.ADDED, repository.importPhoto(id, source))
+                    if (index == 0) {
+                        val photo = repository.observeDetails(id).first()!!.photos.single().id
+                        assertEquals(PhotoResult.DUPLICATE, repository.importPhoto(id, source))
+                        repository.setIncluded(id, photo, false)
+                        assertEquals(PhotoResult.RESTORED, repository.importPhoto(id, source))
+                        assertEquals(photo, repository.observeDetails(id).first()!!.photos.single().id)
+                        // Исключение без соединения будет передано перед добавлением второго файла.
+                        local.setIncluded(id, photo, false)
+                    }
+                    if (index == 1) {
+                        val room = repository.observeDetails(id).first()!!.project
+                        val active = ProjectRemote(ReconstructionApi.create()).ensure(room)
+                        assertEquals(setOf(repository.observeDetails(id).first()!!.photos.single().id), active)
+                        val excluded = repository.observeExcluded(id).first().single()
+                        repository.setIncluded(id, excluded.id, true)
+                    }
                 }
                 id
             }

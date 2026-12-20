@@ -16,7 +16,7 @@ from app.reconstruction.sfm import mapper_options, require_model
 
 def jpeg(level):
     stream = BytesIO()
-    Image.new("RGB", (128, 64), (level, 40, 80)).save(stream, format="JPEG")
+    Image.new("RGB", (640, 480), (level, 40, 80)).save(stream, format="JPEG")
     stream.seek(0)
     return PhotoInput(f"file-{level}.jpg", stream)
 

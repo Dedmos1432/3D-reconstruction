@@ -1,5 +1,16 @@
 package ru.roomreconstruction.domain
 
+const val MAX_PHOTOS = 80
+const val MIN_PHOTOS = 3
+const val MAX_PHOTO_BYTES = 26_214_400L
+
+fun validProjectName(raw: String): Boolean {
+    val name = raw.trim()
+    return name.codePointCount(0, name.length) in 1..100 &&
+        raw.none { it.isISOControl() || it == '\u2028' || it == '\u2029' }
+}
+
+// Ранее созданные проекты со старыми названиями по-прежнему можно открывать.
 data class Project(val id: String, val name: String) {
     init {
         require(name.isNotBlank()) { "Введите название помещения." }
@@ -18,7 +29,8 @@ data class ProjectDetails(
     val latestRun: ReconstructionRun?,
     val latestModel: ReconstructionModel?,
 ) {
-    val missingPhotos: Int get() = (3 - photos.size).coerceAtLeast(0)
+    val missingPhotos: Int get() = (MIN_PHOTOS - photos.size).coerceAtLeast(0)
+    val canReconstruct: Boolean get() = photos.size in MIN_PHOTOS..MAX_PHOTOS
 }
 
 data class Photo(val id: String, val width: Int, val height: Int, val orientation: Int?)

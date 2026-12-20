@@ -28,7 +28,7 @@ class RealSeriesTests(TestCase):
             if path.suffix.lower() in {".jpg", ".jpeg"}
         ]
         blank = BytesIO()
-        Image.new("L", (160, 100), 10).save(blank, "JPEG")
+        Image.new("L", (640, 480), 10).save(blank, "JPEG")
         blank.seek(0)
         photos.append(PhotoInput("isolated.jpg", blank))
         temp = TemporaryDirectory()

@@ -25,6 +25,8 @@ import ru.roomreconstruction.data.remote.RemoteFailure
 import ru.roomreconstruction.data.remote.RunRequestDto
 import ru.roomreconstruction.data.remote.RunStatusDto
 import ru.roomreconstruction.data.remote.checked
+import ru.roomreconstruction.domain.MAX_PHOTOS
+import ru.roomreconstruction.domain.MIN_PHOTOS
 import ru.roomreconstruction.domain.ReconstructionRepository
 import ru.roomreconstruction.domain.RunStage
 import ru.roomreconstruction.domain.RunStatus
@@ -62,7 +64,7 @@ internal class ReconstructionCoordinator @Inject constructor(
     suspend fun process(project: String, run: String) {
         val local = store.active(project, run) ?: return
         val request = RunRequestDto(project, run, local.processingParameters, store.inputs(project, run))
-        if (request.photos.size < 3) {
+        if (request.photos.size !in MIN_PHOTOS..MAX_PHOTOS) {
             store.fail(project, run, context.getString(R.string.input_missing))
             return
         }

@@ -8,15 +8,20 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
 
+from .api.projects import router as projects_router
 from .api.reconstructions import router as jobs_router
 from .api.sfm import router as sfm_router
 from .jobs import JobError, JobQueue
+from .projects import ProjectStore
 
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
     jobs = JobQueue(application.state.work_dir)
     application.state.jobs = jobs
+    application.state.projects = await asyncio.to_thread(
+        ProjectStore, application.state.work_dir
+    )
     await asyncio.to_thread(jobs.start)
     try:
         yield
@@ -28,6 +33,7 @@ app = FastAPI(lifespan=lifespan, title="3D-реконструкция помещ
 app.state.work_dir = Path(__file__).resolve().parents[1] / "work"
 app.include_router(sfm_router)
 app.include_router(jobs_router)
+app.include_router(projects_router)
 
 
 @app.exception_handler(JobError)
