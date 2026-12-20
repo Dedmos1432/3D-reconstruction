@@ -1,158 +1,160 @@
-"""Дисковая очередь M3. Один процесс Uvicorn, один вычислительный поток."""
+"""M3. FastAPI публикует задания в SQLite. Один дочерний процесс выбирает их по порядку."""
 
 import hashlib
 import json
 import logging
-import re
+import multiprocessing
+import sqlite3
 import time
+from contextlib import ExitStack
 from pathlib import Path
-from queue import Empty, Queue
 from tempfile import TemporaryDirectory
-from threading import Event, Lock, Thread
 from typing import BinaryIO
 
-from .jpeg import MAX_PHOTOS, copy_original, read_jpeg, same_bytes
-from .reconstruction.models import PhotoInput, PipelineError, RunConfig
-from .reconstruction.pipeline import current_stage, process_run, save_json
+from .errors import JobError, check_id, conflict, invalid_set, missing_run
+from .jpeg import copy_original, read_jpeg, same_bytes
+from .reconstruction.models import PipelineError, RunConfig
+from .reconstruction.pipeline import process_run
+from .reconstruction.workspace import save_json
+from .runs import RunStore, check_selection
 
 logger = logging.getLogger(__name__)
 
-STAGES = {
-    "preparation": "PREPARATION",
-    "matching": "MATCHING",
-    "sfm": "SFM",
-    "undistortion": "MVS",
-    "conversion": "MVS",
-    "depth": "MVS",
-    "consistency": "MVS",
-    "fusion": "MVS",
-    "filtering": "MVS",
-    "mesh": "MESH_GENERATION",
-    "texturing": "MESH_GENERATION",
-    "packaging": "SAVING",
-    "validation": "SAVING",
-}
 
-
-class JobError(Exception):
-    def __init__(self, status: int, code: str, message: str, action: str):
-        super().__init__(message)
-        self.status = status
-        self.error = {"code": code, "message": message, "action": action}
-
-
-def check_id(value: str):
-    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", value) or re.fullmatch(
-        r"con|prn|aux|nul|com[0-9]|lpt[0-9]", value, re.IGNORECASE
-    ):
-        raise JobError(
-            422,
-            "invalid_id",
-            "Недопустимый идентификатор.",
-            "Используйте латинские буквы, цифры, дефис и подчёркивание.",
-        )
-
-
-def read_json(path: Path):
+def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def store_jpeg(stream: BinaryIO, target: Path) -> str:
-    try:
-        digest = copy_original(stream, target)
-        read_jpeg(target).close()
-        return digest
-    except PipelineError as exc:
-        error = exc.error
-        raise JobError(422, error["code"], error["message"], error["action"]) from exc
+def interrupted():
+    return {
+        "code": "interrupted",
+        "message": "Сервер перезапущен во время обработки.",
+        "action": "Запустите реконструкцию повторно.",
+    }
 
 
-def failure_report(status: dict, error: dict):
-    status.update(status="ERROR", error=error)
-    status["unusedPhotos"] = [
-        {"photoId": key, "reason": error["message"]}
-        for key in status["photoIds"]
-        if key not in status["usedPhotoIds"]
-    ]
-
-
-def finish(folder: Path, status: dict, result: dict):
-    if result["runId"] != status["runId"]:
-        raise ValueError("Ответ другого запуска.")
-    ids = {f"p{i:06d}": key for i, key in enumerate(status["photoIds"], 1)}
-    used = set(result.get("registered", []))
-    reasons = {row["photo_id"]: row["reason"] for row in result.get("unregistered", [])}
-    error = result.get("error")
-    status.update(
-        currentStage=STAGES.get(result["stage"], status["currentStage"]),
-        usedPhotoIds=[ids[k] for k in sorted(used)],
-        unusedPhotos=[
-            {
-                "photoId": key,
-                "reason": reasons.get(k)
-                or (error["message"] if error else "Камера не зарегистрирована."),
-            }
-            for k, key in ids.items()
-            if k not in used
-        ],
-    )
-    if result["status"] == "error":
-        status.update(status="ERROR", error=error)
+def finish(store: RunStore, run: str, result: dict):
+    state = store.status(run)
+    if state["status"] in ("READY", "ERROR"):
         return
-    path = folder / "model.glb"
+    if result["runId"] != run or state["passNumber"] != result["passNumber"]:
+        raise conflict()
+    keys = {f"p{i:06d}": key for i, key in enumerate(state["photoIds"], 1)}
+    used = {keys[key] for key in result.get("registered", [])}
+    reasons = {keys[p["photo_id"]]: p["reason"] for p in result.get("unregistered", [])}
+    if result["status"] == "error":
+        error = result["error"]
+        unused = {
+            k: reasons.get(k, error["message"]) for k in keys.values() if k not in used
+        }
+        store.complete(run, used=used, unused=unused, error=error)
+        return
     if (
         result["status"] != "success"
         or result["model"] != "model.glb"
+        or result["stage"] != "validation"
         or len(used) < 3
-        or path.stat().st_size != result["stats"]["glb"]["bytes"]
     ):
         raise ValueError("Нет проверенного результата.")
+    path = store.folder(run, state["passNumber"]) / "model.glb"
+    size = path.stat().st_size
+    if size != result["stats"]["glb"]["bytes"]:
+        raise ValueError("Изменился размер GLB.")
     with path.open("rb") as stream:
-        checksum = hashlib.file_digest(stream, "sha256").hexdigest()
-    status.update(
-        status="READY",
-        currentStage="SAVING",
-        modelSha256=checksum,
-        modelUrl=f"/api/reconstructions/{folder.name}/model",
+        signature = hashlib.file_digest(stream, "sha256").hexdigest()
+    if signature != result["modelSha256"]:
+        raise ValueError("Файл изменился после проверки.")
+    store.complete(
+        run,
+        used=used,
+        unused=reasons,
+        model={"file": path, "size": size, "sha256": signature},
     )
+
+
+def execute_job(store, run):
+    try:
+        folder = store.folder(run)
+        folder.mkdir(parents=True)
+        photos, config = store.inputs(run)
+        result = process_run(folder, photos, config, full=True, managed=True)
+        finish(store, run, result)
+    except JobError as exc:
+        store.fail(run, exc.error)
+    except Exception:
+        logger.exception("Не удалось завершить запуск %s", run)
+        store.fail(
+            run,
+            {
+                "code": "processing_failed",
+                "message": "Не удалось завершить серверную обработку.",
+                "action": "Проверьте хранилище и повторите запуск.",
+            },
+        )
+
+
+def serve(work, stop, signal):
+    store = RunStore(work, initialize=False)
+    while not stop.is_set():
+        signal.clear()
+        try:
+            run = store.claim()
+            if run is None:
+                signal.wait(1)
+            else:
+                execute_job(store, run)
+        except (OSError, sqlite3.Error):
+            logger.exception("Не удалось обновить очередь заданий")
+            stop.wait(1)
 
 
 class JobQueue:
     def __init__(self, work: Path, capacity: int = 4):
-        self.root = work / "jobs"
-        self.root.mkdir(parents=True, exist_ok=True)
-        self.pending = Queue(maxsize=capacity)
-        self.lock = Lock()
-        self.stopping = Event()
-        self.thread = Thread(target=self._serve, daemon=True, name="reconstruction")
+        self.store = RunStore(work)
+        self.root = self.store.root
+        self.capacity = capacity
+        self.ctx = multiprocessing.get_context("spawn")
+        self.signal = self.ctx.Event()
+        self.stop = self.ctx.Event()
+        self.process = None
 
     def start(self):
-        queued = []
-        for path in self.root.glob("*/status.json"):
-            status = read_json(path)
-            if status["status"] == "QUEUED":
-                queued.append((status["createdAt"], path.parent))
-            elif status["status"] == "PROCESSING":
-                # Не создаём второй процесс после прерывания нативного вычисления.
-                try:
-                    finish(path.parent, status, read_json(path.parent / "result.json"))
-                except (OSError, ValueError, KeyError, TypeError):
-                    failure_report(
-                        status,
-                        {
-                            "code": "interrupted",
-                            "message": "Сервер перезапущен во время обработки.",
-                            "action": "Запустите реконструкцию повторно.",
-                        },
-                    )
-                save_json(path, status)
-        self.thread.start()
-        for _, folder in sorted(queued):
-            self.pending.put(folder)
+        # Повторно не вычисляем прерванный запуск. Готовый отчёт можно
+        # зарегистрировать после перезапуска, если файл всё ещё совпадает.
+        for run in self.store.processing():
+            try:
+                finish(
+                    self.store, run, read_json(self.store.folder(run) / "result.json")
+                )
+            except (OSError, ValueError, TypeError, KeyError, JobError):
+                self.store.fail(run, interrupted())
+        self._recover_legacy()
+        self.process = self.ctx.Process(
+            target=serve,
+            args=(self.store.work, self.stop, self.signal),
+            name="reconstruction-queue",
+        )
+        self.process.start()
 
     def close(self):
-        self.stopping.set()
-        self.thread.join()
+        self.stop.set()
+        self.signal.set()
+        if self.process:
+            self.process.join()
+
+    def wait_idle(self, timeout=300):
+        deadline = time.monotonic() + timeout
+        while self.store.count():
+            if not self.process.is_alive() or time.monotonic() >= deadline:
+                raise TimeoutError("Очередь вычислений не завершила работу.")
+            time.sleep(0.1)
+
+    def start_run(self, project, run, ids, config, *, hashes=None, legacy=False):
+        number = self.store.enqueue(
+            project, run, ids, config, self.capacity, hashes=hashes, legacy=legacy
+        )
+        self.signal.set()
+        return number
 
     def submit(
         self,
@@ -161,29 +163,29 @@ class JobQueue:
         ids: list[str],
         files: list[BinaryIO],
         config: RunConfig,
+        *,
+        recover=False,
     ):
-        for key in (project, run, *ids):
-            check_id(key)
-        if (
-            not 3 <= len(ids) <= MAX_PHOTOS
-            or len(ids) != len(files)
-            or len(set(ids)) != len(ids)
-        ):
-            raise JobError(
-                422,
-                "invalid_set",
-                "Неверный состав запуска.",
-                "Передайте от 3 до 80 разных снимков с уникальными идентификаторами.",
-            )
+        """Совместимость с multipart 0.5. Новому клиенту достаточно списка ID."""
+        check_id(project)
+        check_id(run)
+        check_selection(ids)
+        if len(ids) != len(files):
+            raise invalid_set()
         with TemporaryDirectory(dir=self.root.parent) as temporary:
-            incoming = Path(temporary) / run
-            inputs = incoming / "inputs"
-            inputs.mkdir(parents=True)
+            sources = []
             hashes = []
-            seen: dict[str, list[Path]] = {}
-            for i, file in enumerate(files):
-                path = inputs / f"{i}.jpg"
-                digest = store_jpeg(file, path)
+            seen = {}
+            for i, stream in enumerate(files):
+                path = Path(temporary) / f"{i}.jpg"
+                try:
+                    digest = copy_original(stream, path)
+                    read_jpeg(path).close()
+                except PipelineError as exc:
+                    error = exc.error
+                    raise JobError(
+                        422, error["code"], error["message"], error["action"]
+                    ) from exc
                 matches = seen.setdefault(digest, [])
                 if any(same_bytes(path, other) for other in matches):
                     raise JobError(
@@ -193,110 +195,97 @@ class JobQueue:
                         "Добавьте другие ракурсы.",
                     )
                 matches.append(path)
+                sources.append(path)
                 hashes.append(digest)
-            manifest = {
-                "projectId": project,
-                "runId": run,
-                "config": config.model_dump(),
-                "hashes": dict(zip(ids, hashes, strict=True)),
-            }
             folder = self.root / run
-            with self.lock:
-                if folder.exists():
-                    if read_json(folder / "request.json") != manifest:
-                        raise JobError(
-                            409,
-                            "run_conflict",
-                            "Этот запуск связан с другими данными.",
-                            "Создайте новый запуск.",
-                        )
-                    return
-                if self.pending.full():
-                    raise JobError(
-                        429,
-                        "queue_full",
-                        "Очередь вычислений заполнена.",
-                        "Повторите запрос позже.",
-                    )
-                save_json(incoming / "request.json", manifest)
-                save_json(
-                    incoming / "status.json",
-                    {
-                        "projectId": project,
-                        "runId": run,
-                        "photoIds": ids,
-                        "createdAt": time.time_ns(),
-                        "status": "QUEUED",
-                        "currentStage": None,
-                        "error": None,
-                        "usedPhotoIds": [],
-                        "unusedPhotos": [],
-                        "modelSha256": None,
-                        "modelUrl": None,
-                    },
+            if not recover and (folder / "request.json").is_file():
+                old = read_json(folder / "request.json")
+                if (
+                    old["projectId"] != project
+                    or RunConfig(**old["config"]) != config
+                    or old["hashes"] != dict(zip(ids, hashes, strict=True))
+                ):
+                    raise conflict()
+                return
+            projects = self.store.projects
+            with projects.transaction(write=False) as db:
+                existing = db.execute(
+                    "SELECT 1 FROM runs WHERE client_id=?", (run,)
+                ).fetchone()
+                owner = db.execute(
+                    "SELECT id FROM projects WHERE client_id=?", (project,)
+                ).fetchone()
+                empty = (
+                    not owner
+                    or not db.execute(
+                        "SELECT 1 FROM photos WHERE project_id=?", (owner[0],)
+                    ).fetchone()
                 )
-                # На момент публикации все исходники уже принадлежат запуску.
-                incoming.rename(folder)
-                self.pending.put_nowait(folder)
+            if not existing and empty:
+                if not owner:
+                    projects.create(project, project)
+                for key, path in zip(ids, sources, strict=True):
+                    with path.open("rb") as stream:
+                        projects.add(project, key, stream)
+            return self.start_run(project, run, ids, config, hashes=hashes, legacy=True)
 
-    def status(self, run: str) -> dict:
+    def status(self, run, project=None, *, external=False):
         check_id(run)
-        folder = self.root / run
-        try:
-            status = read_json(folder / "status.json")
-        except FileNotFoundError:
-            status = None
-        if not status or status["runId"] != run:
-            raise JobError(
-                404,
-                "not_found",
-                "Запуск не найден.",
-                "Проверьте сервер и идентификатор запуска.",
-            )
-        if status["status"] == "PROCESSING":
-            status["currentStage"] = STAGES.get(
-                current_stage(folder, "preparation"), "PREPARATION"
-            )
-        return status
+        old = self.root / run / "status.json"
+        if old.is_file():
+            data = read_json(old)
+            if (
+                data["runId"] != run
+                or project is not None
+                and project != data["projectId"]
+            ):
+                raise missing_run()
+            if data["status"] != "QUEUED":
+                return data
+        return self.store.status(run, project, external=external)
 
-    def _serve(self):
-        while not self.stopping.is_set():
-            try:
-                folder = self.pending.get(timeout=0.3)
-            except Empty:
+    def model_path(self, state):
+        if "runNumber" not in state:
+            return self.root / state["runId"] / "model.glb"
+        return self.store.model_path(state["runId"], state["projectId"])
+
+    def _recover_legacy(self):
+        # Старые завершённые каталоги доступны без переноса и перезаписи.
+        for path in self.root.glob("*/status.json"):
+            state = read_json(path)
+            if state["status"] in ("READY", "ERROR"):
                 continue
-            try:
-                self._compute(folder)
-            except Exception:
-                logger.exception("Ошибка хранения данных запуска %s", folder.name)
-            finally:
-                self.pending.task_done()
-
-    def _compute(self, folder):
-        path = folder / "status.json"
-        status = read_json(path)
-        if status["status"] != "QUEUED":
-            return
-        status.update(status="PROCESSING", currentStage="PREPARATION")
-        save_json(path, status)
-        try:
-            manifest = read_json(folder / "request.json")
-            photos = [
-                PhotoInput(f"{key}.jpg", folder / "inputs" / f"{i}.jpg")
-                for i, key in enumerate(status["photoIds"])
+            folder = path.parent
+            run = state["runId"]
+            if state["status"] == "QUEUED":
+                try:
+                    self.store.status(run)
+                    continue
+                except JobError:
+                    pass
+                try:
+                    manifest = read_json(folder / "request.json")
+                    with ExitStack() as stack:
+                        files = [
+                            stack.enter_context(
+                                (folder / "inputs" / f"{i}.jpg").open("rb")
+                            )
+                            for i in range(len(state["photoIds"]))
+                        ]
+                        self.submit(
+                            state["projectId"],
+                            run,
+                            state["photoIds"],
+                            files,
+                            RunConfig(**manifest["config"]),
+                            recover=True,
+                        )
+                    continue
+                except (JobError, OSError, ValueError, KeyError):
+                    logger.exception("Не удалось перенести прежнее задание %s", run)
+            state.update(status="ERROR", error=interrupted())
+            state["unusedPhotos"] = [
+                {"photoId": key, "reason": state["error"]["message"]}
+                for key in state["photoIds"]
             ]
-            result = process_run(
-                folder, photos, RunConfig(**manifest["config"]), full=True
-            )
-            finish(folder, status, result)
-        except Exception:
-            logger.exception("Не удалось завершить запуск %s", folder.name)
-            failure_report(
-                status,
-                {
-                    "code": "processing_failed",
-                    "message": "Не удалось завершить серверную обработку.",
-                    "action": "Проверьте сервер и повторите запуск.",
-                },
-            )
-        save_json(path, status)
+            save_json(path, state)

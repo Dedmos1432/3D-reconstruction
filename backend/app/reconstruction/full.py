@@ -17,6 +17,7 @@ from .openmvs import (
     undistort,
 )
 from .surface import filter_dense, filter_mesh
+from .workspace import Workspace
 
 MESSAGES = {
     "undistortion": "Не удалось скорректировать искажения зарегистрированных снимков.",
@@ -33,8 +34,8 @@ MESSAGES = {
 
 
 @contextmanager
-def stage(root: Path, name: str):
-    (root / "stage.txt").write_text(name, encoding="ascii")
+def stage(work: Workspace, name: str):
+    work.stage(name)
     try:
         yield
     except PipelineError as exc:
@@ -54,30 +55,63 @@ def stage(root: Path, name: str):
         ) from exc
 
 
-def finish_model(root: Path, packet: dict, sparse: dict, stats: dict) -> dict:
+def finish_model(
+    root: Path,
+    packet: dict,
+    sparse: dict,
+    stats: dict,
+    *,
+    work: Workspace | None = None,
+) -> dict:
+    # Координатор публикует GEO только после проверки плотного облака.
+    workspace = work or Workspace(root)
+    tools, maps = build_dense(workspace, packet, stats)
+    if work is not None:
+        work.publish(
+            "geo",
+            {
+                "img": "img.json",
+                "sfm": "sfm.json",
+                "dense": "mvs/dense.ply",
+                "cloud": sparse["cloud"],
+                "sparse": sparse["sparse"],
+                "registered": sparse["registered"],
+                "originals": {
+                    im["id"]: im["original"]
+                    for im in packet["images"]
+                    if im["id"] in sparse["registered"]
+                },
+            },
+        )
+        sparse = work.load_scene()
+    return build_surface(workspace, tools, maps, sparse, stats)
+
+
+def build_dense(work, packet, stats):
+    root = work.root
     directory = root / "mvs"
-    with stage(root, "undistortion"):
+    with stage(work, "undistortion"):
         tools = find_tools()
         registered = undistort(root, packet)
         stats["undistorted_images"] = len(registered)
-    with stage(root, "conversion"):
+    with stage(work, "conversion"):
         execute(
             tools["InterfaceCOLMAP"],
             directory,
             ["-i", "undistorted", "-o", "scene.mvs"],
             ["scene.mvs"],
         )
-    with stage(root, "depth"):
+    with stage(work, "depth"):
         execute(
             tools["DensifyPointCloud"],
             directory,
             densify_args(estimation=True),
             ["depth_pass.mvs"],
         )
-    with stage(root, "consistency"):
+    with stage(work, "consistency"):
         maps = check_depths(directory, registered, stats)
         checksums = fingerprints(directory)
-    with stage(root, "fusion"):
+    with stage(work, "fusion"):
         execute(
             tools["DensifyPointCloud"],
             directory,
@@ -86,12 +120,18 @@ def finish_model(root: Path, packet: dict, sparse: dict, stats: dict) -> dict:
         )
         if checksums != fingerprints(directory):
             raise ValueError("При объединении карты глубины изменились.")
-    with stage(root, "filtering"):
+    with stage(work, "filtering"):
         filter_dense(directory, maps, stats)
-    with stage(root, "mesh"):
+    return tools, maps
+
+
+def build_surface(work, tools, maps, sparse, stats):
+    root = work.root
+    directory = root / "mvs"
+    with stage(work, "mesh"):
         execute(tools["ReconstructMesh"], directory, MESH_ARGS, ["raw_mesh.ply"])
         filter_mesh(directory, maps, stats)
-    with stage(root, "texturing"):
+    with stage(work, "texturing"):
         execute(
             tools["TextureMesh"],
             directory,
@@ -100,9 +140,9 @@ def finish_model(root: Path, packet: dict, sparse: dict, stats: dict) -> dict:
         )
         check_atlases(directory)
     candidate = root / "model.pending"
-    with stage(root, "packaging"):
+    with stage(work, "packaging"):
         pack_obj(directory / "textured.obj", candidate, sparse["cameras"][0], stats)
-    with stage(root, "validation"):
+    with stage(work, "validation"):
         stats["glb"] = validate_glb(candidate)
         if stats["glb"]["triangles"] != stats["textured_faces"]:
             raise ValueError("Не совпало количество граней.")

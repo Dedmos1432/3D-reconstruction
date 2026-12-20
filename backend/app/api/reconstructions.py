@@ -1,16 +1,45 @@
 from typing import Annotated
 
-from fastapi import APIRouter, File, Form, Request, UploadFile
+from fastapi import APIRouter, File, Form, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import ValidationError
 
 from ..jobs import JobError
 from ..reconstruction.models import RunConfig
 
-router = APIRouter(prefix="/api/reconstructions")
+router = APIRouter(prefix="/api")
 
 
-@router.post("", status_code=202)
+@router.post("/projects/{project_id}/runs", status_code=202)
+def create_run(
+    request: Request,
+    project_id: str,
+    run_id: Annotated[str, Form(alias="runId")],
+    photo_ids: Annotated[list[str], Form(alias="photoIds")],
+    hashes: Annotated[list[str] | None, Form(alias="photoHashes")] = None,
+    config: Annotated[str, Form()] = "{}",
+):
+    try:
+        options = RunConfig.model_validate_json(config)
+    except ValidationError as exc:
+        raise JobError(
+            422,
+            "invalid_config",
+            "Неверные параметры обработки.",
+            "Проверьте настройки запуска.",
+        ) from exc
+    number = request.app.state.jobs.start_run(
+        project_id, run_id, photo_ids, options, hashes=hashes
+    )
+    return {"projectId": project_id, "runId": run_id, "runNumber": number}
+
+
+@router.get("/projects/{project_id}/runs")
+def history(request: Request, project_id: str):
+    return request.app.state.jobs.store.history(project_id)
+
+
+@router.post("/reconstructions", status_code=202)
 def submit(
     request: Request,
     project_id: Annotated[str, Form(alias="projectId")],
@@ -42,15 +71,23 @@ def submit(
     return {"runId": run_id}
 
 
-@router.get("/{run_id}")
-def status(request: Request, run_id: str):
-    return request.app.state.jobs.status(run_id)
+@router.get("/reconstructions/{run_id}")
+def status(
+    request: Request,
+    run_id: str,
+    project: Annotated[str | None, Query(alias="projectId")] = None,
+):
+    return request.app.state.jobs.status(run_id, project, external=True)
 
 
-@router.get("/{run_id}/model")
-def model(request: Request, run_id: str):
+@router.get("/reconstructions/{run_id}/model")
+def model(
+    request: Request,
+    run_id: str,
+    project: Annotated[str | None, Query(alias="projectId")] = None,
+):
     jobs = request.app.state.jobs
-    state = jobs.status(run_id)
+    state = jobs.status(run_id, project, external=True)
     if state["status"] != "READY":
         raise JobError(
             409,
@@ -58,7 +95,7 @@ def model(request: Request, run_id: str):
             "Готовой модели для этого запуска нет.",
             "Проверьте состояние реконструкции.",
         )
-    path = jobs.root / run_id / "model.glb"
+    path = jobs.model_path(state)
     if not path.is_file():
         raise JobError(
             500,

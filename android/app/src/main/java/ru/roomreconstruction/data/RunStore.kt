@@ -11,7 +11,7 @@ import ru.roomreconstruction.data.local.ReconstructionRunEntity
 import ru.roomreconstruction.domain.RunStage
 import ru.roomreconstruction.domain.RunStatus
 
-internal data class UploadPhoto(val id: String, val file: File)
+internal data class UploadPhoto(val id: String, val file: File, val hash: String)
 
 internal class RunStore @Inject constructor(
     database: ProjectDatabase,
@@ -36,8 +36,14 @@ internal class RunStore @Inject constructor(
     }
 
     suspend fun inputs(project: String, run: String) = projects.withProjectWrite {
-        dao.inputs(project, run).map { UploadPhoto(it.id, files.photoFile(project, it.filePath)) }
+        dao.inputs(project, run).map { UploadPhoto(it.id, files.photoFile(project, it.filePath), it.contentHash) }
     }
+
+    suspend fun syncSelection(project: String, photos: List<UploadPhoto>) =
+        projects.syncSelection(project, photos)
+
+    suspend fun connectionNotice(project: String, run: String, message: String?) =
+        dao.connectionNotice(project, run, message)
 
     suspend fun advance(project: String, run: String, stage: RunStage) =
         dao.advance(project, run, stage) == 1
@@ -87,6 +93,6 @@ internal class RunStore @Inject constructor(
     }
 
     private companion object {
-        const val PARAMETERS = """{"ratio":0.8,"min_inliers":15,"geometry_error_px":2.0,"min_angle_deg":1.0,"reprojection_error_px":4.0,"use_two_view_tracks":true,"max_image_size":1600,"max_features":4096}"""
+        const val PARAMETERS = """{"ratio":0.8,"min_inliers":15,"geometry_error_px":2.0,"min_angle_deg":1.0,"reprojection_error_px":4.0,"use_two_view_tracks":true,"max_image_size":1600,"max_features":8192,"retry_image_size":2400}"""
     }
 }

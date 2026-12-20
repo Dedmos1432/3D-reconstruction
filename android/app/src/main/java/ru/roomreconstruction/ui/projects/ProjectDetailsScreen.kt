@@ -324,5 +324,6 @@ internal fun RunStage.label(): Int = when (this) {
     RunStage.SFM -> R.string.sfm
     RunStage.MVS -> R.string.mvs
     RunStage.MODEL -> R.string.model_stage
+    RunStage.TEXTURING -> R.string.texturing
     RunStage.SAVING -> R.string.saving
 }

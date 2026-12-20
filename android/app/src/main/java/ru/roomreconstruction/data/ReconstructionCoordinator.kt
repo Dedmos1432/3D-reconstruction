@@ -25,6 +25,7 @@ import ru.roomreconstruction.data.remote.RemoteFailure
 import ru.roomreconstruction.data.remote.RunRequestDto
 import ru.roomreconstruction.data.remote.RunStatusDto
 import ru.roomreconstruction.data.remote.checked
+import ru.roomreconstruction.data.remote.explanation
 import ru.roomreconstruction.domain.MAX_PHOTOS
 import ru.roomreconstruction.domain.MIN_PHOTOS
 import ru.roomreconstruction.domain.ReconstructionRepository
@@ -61,6 +62,30 @@ internal class ReconstructionCoordinator @Inject constructor(
         }
     }
 
+    private suspend fun submit(request: RunRequestDto) {
+        suspend fun start() = api.startRun(
+            request.projectId, request.runId, request.photos.map { it.id },
+            request.photos.map { it.hash }, request.config,
+        )
+
+        var sent = start()
+        if (sent.code() == 404 || sent.code() == 409) {
+            val json = sent.errorBody()?.use { JSONObject(it.string()) }
+            val error = json?.optJSONObject("error")
+            sent = when {
+                // Совместимость с 0.5, где у маршрута запуска нет каталога проектов.
+                sent.code() == 404 && error == null -> api.submit(request.multipart())
+                error != null && error.optString("code") in setOf("missing_project", "selection_changed") &&
+                    store.syncSelection(request.projectId, request.photos) -> start()
+                error != null -> throw RemoteFailure(error.explanation())
+                else -> throw IllegalStateException("Неизвестный ответ сервера.")
+            }
+        }
+        val receipt = sent.checked().use { JSONObject(it.string()) }
+        check(sent.code() == 202 && receipt.getString("runId") == request.runId)
+        check(receipt.optString("projectId", request.projectId) == request.projectId)
+    }
+
     suspend fun process(project: String, run: String) {
         val local = store.active(project, run) ?: return
         val request = RunRequestDto(project, run, local.processingParameters, store.inputs(project, run))
@@ -71,25 +96,28 @@ internal class ReconstructionCoordinator @Inject constructor(
         var report = emptyMap<String, String?>()
         var submitted = local.status == RunStatus.PROCESSING
         var lastStage = local.currentStage
+        var notice = local.errorMessage != null
         var failures = 0
         var saving = false
         while (store.active(project, run) != null) {
             try {
-                val response = api.status(run)
+                val response = api.status(run, project)
                 if (response.code() == 404 && !submitted) {
                     response.errorBody()?.close()
                     if (request.photos.any { !it.file.isFile }) {
                         store.fail(project, run, context.getString(R.string.input_missing))
                         return
                     }
-                    val sent = api.submit(request.multipart())
-                    val receipt = sent.checked().use { JSONObject(it.string()) }
-                    check(sent.code() == 202 && receipt.getString("runId") == run)
+                    submit(request)
                     submitted = true
                     continue
                 }
                 val status = response.checked().use { RunStatusDto.parse(JSONObject(it.string()), request) }
                 submitted = true
+                if (notice) {
+                    store.connectionNotice(project, run, null)
+                    notice = false
+                }
                 report = status.report
                 val stage = if (status.status == RunStatus.READY) RunStage.SAVING else status.stage
                 if (stage != null && stage != lastStage) {
@@ -107,7 +135,7 @@ internal class ReconstructionCoordinator @Inject constructor(
                     }
                     RunStatus.READY -> {
                         saving = true
-                        val model = api.model(run)
+                        val model = api.model(run, project)
                         model.checked().use { body ->
                             check(model.headers()["X-Run-Id"] == run)
                             check(body.contentType()?.subtype == "gltf-binary")
@@ -121,13 +149,15 @@ internal class ReconstructionCoordinator @Inject constructor(
             } catch (error: RemoteFailure) {
                 store.fail(project, run, error.explanation, report)
                 return
-            } catch (_: IOException) {
+            } catch (error: IOException) {
                 currentCoroutineContext().ensureActive()
-                if (++failures >= 4) {
+                if (!notice) {
                     val message = if (saving) R.string.model_save_failed else R.string.connection_failed
-                    store.fail(project, run, context.getString(message), report)
-                    return
+                    store.connectionNotice(project, run, context.getString(message))
+                    notice = true
                 }
+                // WorkManager повторит запрос с тем же runId. Ошибка сети не завершает запуск.
+                if (++failures >= 4) throw error
                 delay(3_000L * failures)
             } catch (_: Exception) {
                 val message = if (saving) R.string.model_save_failed else R.string.response_failed

@@ -156,6 +156,30 @@ internal class RoomProjectRepository @Inject constructor(
             }
         }
 
+    /** Досылаем снимки локального режима только пока набор на телефоне не менялся. */
+    internal suspend fun syncSelection(projectId: String, photos: List<UploadPhoto>): Boolean =
+        withContext(Dispatchers.IO) {
+            writes.withLock {
+                val server = checkNotNull(remote)
+                val expected = photos.map { it.id }.toSet()
+                val included = dao.includedIds(projectId).toSet()
+                if (included != expected) return@withLock false
+                val project = Project(projectId, dao.projectName(projectId))
+                if (!validProjectName(project.name)) return@withLock false
+                val active = server.ensure(project)
+                val excluded = dao.excludedIds(projectId)
+                // Не исключаем из проекта неизвестные клиенту кадры.
+                if ((active - expected).any { it !in excluded }) return@withLock false
+                for (id in active - expected) server.exclude(projectId, id)
+                for (photo in photos) {
+                    if (photo.id in active) continue
+                    val id = server.upload(project, photo.id, photo.file, emptyList()) ?: throw IOException()
+                    if (id != photo.id) return@withLock false
+                }
+                true
+            }
+        }
+
     private suspend fun checkSpace(projectId: String) {
         if (dao.includedCount(projectId) >= MAX_PHOTOS) throw PhotoException(PhotoResult.FULL)
     }

@@ -37,7 +37,7 @@ data class Photo(val id: String, val width: Int, val height: Int, val orientatio
 
 enum class RunStatus { QUEUED, PROCESSING, READY, ERROR }
 
-enum class RunStage { PREPARATION, MATCHING, SFM, MVS, MODEL, SAVING }
+enum class RunStage { PREPARATION, MATCHING, SFM, MVS, MODEL, TEXTURING, SAVING }
 
 data class ReconstructionRun(
     val id: String,

@@ -1,4 +1,5 @@
 import asyncio
+import sqlite3
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
@@ -12,16 +13,13 @@ from .api.projects import router as projects_router
 from .api.reconstructions import router as jobs_router
 from .api.sfm import router as sfm_router
 from .jobs import JobError, JobQueue
-from .projects import ProjectStore
 
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
-    jobs = JobQueue(application.state.work_dir)
+    jobs = await asyncio.to_thread(JobQueue, application.state.work_dir)
     application.state.jobs = jobs
-    application.state.projects = await asyncio.to_thread(
-        ProjectStore, application.state.work_dir
-    )
+    application.state.projects = jobs.store.projects
     await asyncio.to_thread(jobs.start)
     try:
         yield
@@ -34,6 +32,22 @@ app.state.work_dir = Path(__file__).resolve().parents[1] / "work"
 app.include_router(sfm_router)
 app.include_router(jobs_router)
 app.include_router(projects_router)
+
+
+@app.exception_handler(sqlite3.Error)
+@app.exception_handler(OSError)
+async def storage_error(request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content={
+            "status": "ERROR",
+            "error": {
+                "code": "storage_error",
+                "message": "Хранилище сервера недоступно.",
+                "action": "Проверьте свободное место и повторите запрос.",
+            },
+        },
+    )
 
 
 @app.exception_handler(JobError)

@@ -11,26 +11,19 @@ from uuid import uuid4
 from ..jpeg import MAX_PHOTOS, same_bytes
 from .models import PhotoInput, PipelineError, RunConfig
 from .preprocessing import prepare
+from .workspace import Workspace, save_json
 
 DEFAULT_CONFIG = RunConfig()
 # Общий лимит нативных вычислений для очереди и прежних диагностических маршрутов.
 COMPUTE_SLOT = Lock()
 
 
-def save_json(path: Path, value: dict) -> None:
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(
-        json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2),
-        encoding="utf-8",
-    )
-    tmp.replace(path)
-
-
 def failure(run_id: str, stage: str, error: PipelineError) -> dict:
     return {"runId": run_id, "status": "error", "stage": stage, "error": error.error}
 
 
-def _prepare_inputs(photos: Iterable[PhotoInput], root: Path, config: RunConfig):
+def _prepare_inputs(photos: Iterable[PhotoInput], work: Workspace, config: RunConfig):
+    root = work.root
     for folder in ("originals", "images", "thumbnails"):
         (root / folder).mkdir()
     images = []
@@ -65,7 +58,8 @@ def _prepare_inputs(photos: Iterable[PhotoInput], root: Path, config: RunConfig)
     save_json(
         root / "img.json",
         {
-            "runId": root.name,
+            "runId": work.run,
+            "passNumber": work.pass_no,
             "config": config.model_dump(),
             "images": images,
             "database": "database.db",
@@ -117,19 +111,27 @@ def _run(photos, work_dir: Path, config: RunConfig, *, full: bool) -> dict:
 
 
 def process_run(
-    root: Path, photos: Iterable[PhotoInput], config: RunConfig, *, full: bool
+    root: Path,
+    photos: Iterable[PhotoInput],
+    config: RunConfig,
+    *,
+    full: bool,
+    managed: bool = False,
 ) -> dict:
-    """Запуск в уже выделенной папке. Имя папки совпадает с runId."""
-    run_id = root.name
+    """Запуск в уже выделенной папке. У очереди каждый проход хранится отдельно."""
+    work = Workspace(root, managed)
+    run_id = work.run
     stage = "preparation"
     try:
         save_json(root / "config.json", config.model_dump())
-        _prepare_inputs(photos, root, config)
+        _prepare_inputs(photos, work, config)
         stage = "matching"
-        (root / "stage.txt").write_text(stage, encoding="ascii")
+        work.stage(stage)
         # Изолируем нативные библиотеки и их глобальные настройки журналов.
         # В команду попадает только путь, построенный сервером.
         command = [sys.executable, "-m", "app.reconstruction.worker", str(root)]
+        if managed:
+            command.append("--managed")
         if full:
             command.append("--full")
         with COMPUTE_SLOT, (root / "diagnostics.log").open("wb") as log:
@@ -160,6 +162,7 @@ def process_run(
                 "Проверьте доступ к файлам и свободное место.",
             ),
         )
+    result["passNumber"] = work.pass_no
     try:
         save_json(root / "result.json", result)
     except OSError:

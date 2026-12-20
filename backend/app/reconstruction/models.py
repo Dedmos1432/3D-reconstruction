@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
@@ -19,6 +19,7 @@ class RunConfig(BaseModel):
     use_two_view_tracks: bool = True
     max_image_size: int = Field(1600, ge=64, le=8192)
     max_features: int = Field(4096, ge=8, le=30000)
+    retry_image_size: Literal[2400] = 2400
 
 
 @dataclass(frozen=True)

@@ -1,5 +1,6 @@
 """Изолированный процесс OpenCV, COLMAP и OpenMVS. Ему передаётся подготовленная папка."""
 
+import hashlib
 import json
 import sys
 import traceback
@@ -11,8 +12,9 @@ import pycolmap
 from .geometry_verification import require_scene
 from .image_graph import build_graph
 from .models import PipelineError, RunConfig
-from .pipeline import current_stage, failure, save_json
+from .pipeline import current_stage, failure
 from .sfm import reconstruct
+from .workspace import Workspace, save_json
 
 
 def unregistered(packet: dict, result: dict) -> list[dict]:
@@ -41,7 +43,8 @@ def unregistered(packet: dict, result: dict) -> list[dict]:
     return unused
 
 
-def compute(root: Path, *, full: bool = False) -> None:
+def compute(root: Path, *, full: bool = False, managed: bool = False) -> None:
+    work = Workspace(root, managed)
     packet = json.loads((root / "img.json").read_text(encoding="utf-8"))
     config = RunConfig.model_validate(packet["config"])
     stats = {
@@ -64,26 +67,29 @@ def compute(root: Path, *, full: bool = False) -> None:
         try:
             packet["eligible"] = require_scene(packet["images"], packet["components"])
         finally:
-            save_json(root / "img.json", packet)
+            work.publish("img", packet)
         stage = "sfm"
-        (root / "stage.txt").write_text(stage, encoding="ascii")
+        work.stage(stage)
+        packet = work.load("img")
         sparse = reconstruct(root, packet, config, stats)
         if full:
             from .full import finish_model
 
             save_json(root / "sfm.json", sparse)
-            output = finish_model(root, packet, sparse, stats)
+            output = finish_model(root, packet, sparse, stats, work=work)
+            with (root / output["model"]).open("rb") as model:
+                output["modelSha256"] = hashlib.file_digest(model, "sha256").hexdigest()
             stage = "validation"
         else:
             output = sparse
-        result = dict(runId=root.name, stage=stage, status="success", **output)
+        result = dict(runId=work.run, stage=stage, status="success", **output)
     except PipelineError as exc:
         if exc.__cause__ is not None:
             traceback.print_exc(file=sys.stderr)
-        result = failure(root.name, stage, exc)
+        result = failure(work.run, stage, exc)
     except OSError:
         result = failure(
-            root.name,
+            work.run,
             stage,
             PipelineError(
                 "storage_error",
@@ -94,7 +100,7 @@ def compute(root: Path, *, full: bool = False) -> None:
     except Exception:  # noqa: BLE001 — граница вычислительного процесса
         traceback.print_exc(file=sys.stderr)  # Только локальный diagnostics.log.
         result = failure(
-            root.name,
+            work.run,
             stage,
             PipelineError(
                 "computation_failed",
@@ -108,6 +114,7 @@ def compute(root: Path, *, full: bool = False) -> None:
             result["registered"] = sparse["registered"]
             result["sfm"] = "sfm.json"
     result.update(
+        passNumber=work.pass_no,
         stats=stats,
         images=[{"id": im["id"], "name": im["name"]} for im in packet["images"]],
         isolated=packet.get("isolated", []),
@@ -118,4 +125,8 @@ def compute(root: Path, *, full: bool = False) -> None:
 
 
 if __name__ == "__main__":
-    compute(Path(sys.argv[1]), full="--full" in sys.argv[2:])
+    compute(
+        Path(sys.argv[1]),
+        full="--full" in sys.argv[2:],
+        managed="--managed" in sys.argv[2:],
+    )

@@ -1,7 +1,7 @@
 import asyncio
 import hashlib
-import json
 import os
+import sqlite3
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,7 +13,6 @@ from PIL import Image
 
 from app.jobs import JobQueue
 from app.main import app
-from app.reconstruction.pipeline import save_json
 
 
 def form(run="r1", project="project", levels=(20, 90, 190)):
@@ -63,7 +62,7 @@ class JobTests(IsolatedAsyncioTestCase):
         try:
             self.assertEqual((await self.post(fields)).status_code, 202)
             self.assertEqual((await self.client.get("/health")).status_code, 200)
-            await asyncio.wait_for(asyncio.to_thread(self.queue.pending.join), 300)
+            await asyncio.wait_for(asyncio.to_thread(self.queue.wait_idle), 300)
             state = (await self.client.get(self.url + "/r1")).json()
             self.assertEqual(state["status"], "READY", state["error"])
             self.assertGreaterEqual(len(state["usedPhotoIds"]), 3)
@@ -82,6 +81,42 @@ class JobTests(IsolatedAsyncioTestCase):
             self.assertEqual(response.content[:4], b"glTF")
             self.assertEqual(
                 hashlib.sha256(response.content).hexdigest(), state["modelSha256"]
+            )
+            self.assertIsNotNone(state["modelId"])
+            with restored.store.projects.transaction(write=False) as db:
+                row = db.execute("SELECT * FROM runs").fetchone()
+                self.assertTrue((self.root / row["img_key"]).is_file())
+                self.assertTrue((self.root / row["geo_key"]).is_file())
+                self.assertEqual(
+                    db.execute("SELECT count(*) FROM models").fetchone()[0], 1
+                )
+                self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
+            for statement in ("DELETE FROM models", "UPDATE models SET size=1"):
+                with (
+                    self.assertRaises(sqlite3.IntegrityError),
+                    restored.store.projects.transaction() as db,
+                ):
+                    db.execute(statement)
+            wrong = await self.client.get(self.url + "/r1/model?projectId=another")
+            self.assertEqual(wrong.status_code, 404)
+            # Вторая попытка на однотонных снимках должна дать реальный отказ.
+            catalog = restored.store.projects
+            for key in state["photoIds"]:
+                catalog.include("project", key, False)
+            for i, (_, (_, content, _)) in enumerate(form()[3::2]):
+                catalog.add("project", f"blank{i}", BytesIO(content))
+            sent = await self.client.post(
+                "/api/projects/project/runs",
+                data={"runId": "r2", "photoIds": ["blank0", "blank1", "blank2"]},
+            )
+            self.assertEqual(sent.status_code, 202, sent.text)
+            await asyncio.to_thread(restored.wait_idle, 60)
+            self.assertEqual(restored.status("r2")["status"], "ERROR")
+            self.assertEqual(
+                restored.store.history("project")["latestModelRunId"], "r1"
+            )
+            self.assertEqual(
+                (await self.client.get(state["modelUrl"])).content, response.content
             )
         finally:
             await asyncio.to_thread(restored.close)
@@ -106,7 +141,7 @@ class JobTests(IsolatedAsyncioTestCase):
             response = await self.post(form())
             self.assertEqual(response.status_code, 202, response.text)
             self.assertEqual(response.json()["runId"], "r1")
-        self.assertEqual(self.queue.pending.qsize(), 1)
+        self.assertEqual(self.queue.store.count(queued_only=True), 1)
         self.assertEqual((await self.post(form(project="another"))).status_code, 409)
         self.assertEqual((await self.post(form(levels=(5, 6, 7)))).status_code, 409)
         self.assertEqual((await self.post(form("r2"))).status_code, 429)
@@ -120,7 +155,7 @@ class JobTests(IsolatedAsyncioTestCase):
         app.state.jobs = recovered
         recovered.start()
         try:
-            await asyncio.wait_for(asyncio.to_thread(recovered.pending.join), 60)
+            await asyncio.wait_for(asyncio.to_thread(recovered.wait_idle), 60)
             state = (await self.client.get(self.url + "/r1")).json()
             self.assertEqual(state["status"], "ERROR")
             self.assertEqual(state["error"]["code"], "insufficient_connectivity")
@@ -137,12 +172,10 @@ class JobTests(IsolatedAsyncioTestCase):
 
     async def test_interrupted_worker_never_publishes_partial_model(self):
         await self.post(form())
-        folder = self.queue.root / "r1"
-        status = folder / "status.json"
-        data = json.loads(status.read_text(encoding="utf-8"))
-        data["status"] = "PROCESSING"
-        save_json(status, data)
-        (folder / "stage.txt").write_text("mesh")
+        self.assertEqual(self.queue.store.claim(), "r1")
+        folder = self.queue.store.folder("r1")
+        folder.mkdir(parents=True)
+        self.queue.store.checkpoint("r1", 1, "MESH_GENERATION")
         (folder / "model.glb").write_bytes(b"incomplete")
         self.assertEqual(self.queue.status("r1")["currentStage"], "MESH_GENERATION")
         recovered = JobQueue(self.root)

@@ -19,6 +19,7 @@ from app.reconstruction.openmvs import (
     find_tools,
 )
 from app.reconstruction.surface import filter_dense, observed_faces
+from app.reconstruction.workspace import Workspace
 
 
 def view(image_id=1, depth=1.0):
@@ -161,7 +162,10 @@ class ToolTests(TestCase):
                 run.return_value.returncode = status
                 if status:
                     (root / "out").write_bytes(b"partial")
-                with self.assertRaises(PipelineError) as error, stage(root, name):
+                with (
+                    self.assertRaises(PipelineError) as error,
+                    stage(Workspace(root), name),
+                ):
                     execute("tool", root, [], ["out"])
                 self.assertEqual(error.exception.error["code"], name + "_failed")
                 self.assertEqual(error.exception.error["message"], MESSAGES[name])

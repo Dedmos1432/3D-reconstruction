@@ -48,7 +48,15 @@ class RunStoreTest {
 
     @Test
     fun snapshotDoesNotChangeAndFailureUsesNewId() = runBlocking {
-        val run = store.create("p").id
+        val first = store.create("p")
+        val run = first.id
+        val config = org.json.JSONObject(first.processingParameters)
+        assertEquals(1600, config.getInt("max_image_size"))
+        assertEquals(2400, config.getInt("retry_image_size"))
+        store.connectionNotice("p", run, "Нет ответа")
+        assertEquals(RunStatus.QUEUED, store.active("p", run)?.status)
+        store.connectionNotice("p", run, null)
+        assertNull(store.active("p", run)?.errorMessage)
         repository.setIncluded("p", "a", false)
         assertEquals(report.keys, store.inputs("p", run).map { it.id }.toSet())
         assertTrue(dao.participation(run).all { it.isUsed == null })

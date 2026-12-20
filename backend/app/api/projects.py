@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, File, Form, Request, UploadFile
 
-from ..jobs import JobError
+from ..errors import JobError
 from ..reconstruction.models import PipelineError
 
 router = APIRouter(prefix="/api/projects")

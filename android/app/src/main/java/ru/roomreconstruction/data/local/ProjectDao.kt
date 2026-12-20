@@ -91,6 +91,9 @@ internal interface ProjectDao {
     @Query("SELECT COUNT(*) FROM photos WHERE projectId = :projectId AND isIncluded = 1")
     suspend fun includedCount(projectId: String): Int
 
+    @Query("SELECT id FROM photos WHERE projectId = :projectId AND isIncluded = 1")
+    suspend fun includedIds(projectId: String): List<String>
+
     @Query("SELECT id FROM photos WHERE projectId = :projectId AND isIncluded = 0")
     suspend fun excludedIds(projectId: String): List<String>
 

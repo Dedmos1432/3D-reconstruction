@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from PIL import ImageOps
 
-from .jobs import JobError, check_id
+from .errors import JobError, check_id
 from .jpeg import MAX_PHOTOS, copy_original, read_jpeg, same_bytes
 
 
@@ -69,13 +69,18 @@ class ProjectStore:
             """)
 
     @contextmanager
-    def _write(self, key: str, name: str | None = None):
-        check_id(key)
+    def transaction(self, *, write=True):
         with closing(sqlite3.connect(self.path, timeout=15)) as db, db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield db
+
+    @contextmanager
+    def _write(self, key: str, name: str | None = None):
+        check_id(key)
+        with self.transaction() as db:
             # Проверка свободного места в серии и включение выполняются под одной блокировкой.
-            db.execute("BEGIN IMMEDIATE")
             if name is not None:
                 db.execute(
                     "INSERT INTO projects(client_id,name) VALUES (?,?) "

@@ -39,15 +39,25 @@ internal interface ReconstructionApi {
         @Query("included") included: Boolean,
     ): Response<ResponseBody>
 
+    @FormUrlEncoded
+    @POST("api/projects/{project}/runs")
+    suspend fun startRun(
+        @Path("project") project: String,
+        @Field("runId") runId: String,
+        @Field("photoIds") photoIds: List<String>,
+        @Field("photoHashes") photoHashes: List<String>,
+        @Field("config") config: String,
+    ): Response<ResponseBody>
+
     @POST("api/reconstructions")
     suspend fun submit(@Body body: MultipartBody): Response<ResponseBody>
 
     @GET("api/reconstructions/{runId}")
-    suspend fun status(@Path("runId") id: String): Response<ResponseBody>
+    suspend fun status(@Path("runId") id: String, @Query("projectId") project: String): Response<ResponseBody>
 
     @Streaming
     @GET("api/reconstructions/{runId}/model")
-    suspend fun model(@Path("runId") id: String): Response<ResponseBody>
+    suspend fun model(@Path("runId") id: String, @Query("projectId") project: String): Response<ResponseBody>
 
     companion object {
         fun create(): ReconstructionApi {
@@ -74,7 +84,7 @@ internal data class RunRequestDto(
         val body = MultipartBody.Builder().setType(MultipartBody.FORM)
             .addFormDataPart("projectId", projectId)
             .addFormDataPart("runId", runId)
-            .addFormDataPart("config", config)
+            .addFormDataPart("config", JSONObject(config).apply { remove("retry_image_size") }.toString())
         for (photo in photos) {
             body.addFormDataPart("photoIds", photo.id)
             body.addFormDataPart("photos", "${photo.id}.jpg", photo.file.asRequestBody("image/jpeg".toMediaType()))

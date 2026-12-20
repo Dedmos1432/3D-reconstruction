@@ -76,6 +76,12 @@ internal abstract class RunDao {
     )
     abstract suspend fun advance(projectId: String, runId: String, stage: RunStage): Int
 
+    @Query(
+        """UPDATE reconstruction_runs SET errorMessage=:message
+           WHERE id=:runId AND projectId=:projectId AND status IN ('QUEUED','PROCESSING')""",
+    )
+    abstract suspend fun connectionNotice(projectId: String, runId: String, message: String?)
+
     @Update
     protected abstract suspend fun updateRun(run: ReconstructionRunEntity)
 
