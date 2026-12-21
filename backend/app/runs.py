@@ -243,6 +243,18 @@ class RunStore:
             photos.append(PhotoInput(p["client_id"] + ".jpg", path, p["client_id"]))
         return photos, config
 
+    def matches_inputs(self, run, pass_no, images, config):
+        """Сверка опубликованного IMG именно с S(r), а не текущей подборкой."""
+        with self.projects.transaction(write=False) as db:
+            row = _run(db, run)
+            return (
+                row["status"] == "PROCESSING"
+                and row["pass_no"] == pass_no
+                and json.loads(row["parameters"])[pass_no - 1] == config
+                and [(im["photo_id"], im["sha256"]) for im in images]
+                == [(p["client_id"], p["sha256"]) for p in _frames(db, row["id"])]
+            )
+
     def begin_second_pass(self, run):
         with self.projects.transaction() as db:
             row = _run(db, run)

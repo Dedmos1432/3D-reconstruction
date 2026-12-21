@@ -3,6 +3,9 @@
 from contextlib import contextmanager
 from pathlib import Path
 
+import pycolmap
+
+from .calibration import to_working
 from .depth import check_depths, fingerprints
 from .export import pack_obj
 from .glb import validate_glb
@@ -47,12 +50,70 @@ def stage(work: Workspace, name: str):
             exc.error["action"],
             **exc.error["details"],
         ) from exc
+    except OSError as exc:
+        raise PipelineError(
+            "storage_error",
+            MESSAGES[name],
+            "Проверьте свободное место и права на чтение и запись.",
+        ) from exc
     except Exception as exc:
         raise PipelineError(
             f"{name}_failed",
             MESSAGES[name],
             "Проверьте файлы запуска, свободное место и качество исходных кадров.",
         ) from exc
+
+
+def geometry_packet(root, packet, sparse, maps):
+    corrected = pycolmap.Reconstruction(root / "mvs/undistorted/sparse")
+    sources = {im["image_id"]: im for im in packet["images"]}
+    cameras = {c["image_id"]: c for c in sparse["cameras"]}
+    frames = []
+    for depth in maps:
+        src = sources[depth.image_id]
+        frame = corrected.image(depth.image_id)
+        frames.append(
+            {
+                "id": src["id"],
+                "photo_id": src["photo_id"],
+                "image_id": depth.image_id,
+                "original": src["original"],
+                "sha256": src["sha256"],
+                "original_size": src["original_size"],
+                "orientation": src["orientation"],
+                "oriented_size": src["oriented_size"],
+                "working": src["working"],
+                "original_to_working": to_working(src, "original").tolist(),
+                "oriented_to_working": to_working(src, "oriented").tolist(),
+                "camera": cameras[depth.image_id],
+                "undistorted": {
+                    "image": f"mvs/undistorted/images/{frame.name}",
+                    "size": [frame.camera.width, frame.camera.height],
+                    "model": frame.camera.model_name,
+                    "K": frame.camera.calibration_matrix().tolist(),
+                },
+                "depth": {
+                    "file": f"mvs/{depth.filename}",
+                    "size": list(depth.depth.shape[::-1]),
+                    "K": depth.k.tolist(),
+                    "R": depth.rotation.tolist(),
+                    "center": depth.center.tolist(),
+                    "pixel_center": [0, 0],
+                },
+            }
+        )
+    return {
+        "img": "img.json",
+        "sfm": "sfm.json",
+        "dense": "mvs/dense.ply",
+        "cloud": sparse["cloud"],
+        "sparse": sparse["sparse"],
+        "sparse_observations": "sfm.json",
+        "dense_observations": "mvs/observations.npy",
+        "registered": sparse["registered"],
+        "frames": frames,
+        "originals": {im["id"]: im["original"] for im in frames},
+    }
 
 
 def finish_model(
@@ -67,22 +128,7 @@ def finish_model(
     workspace = work or Workspace(root)
     tools, maps = build_dense(workspace, packet, stats)
     if work is not None:
-        work.publish(
-            "geo",
-            {
-                "img": "img.json",
-                "sfm": "sfm.json",
-                "dense": "mvs/dense.ply",
-                "cloud": sparse["cloud"],
-                "sparse": sparse["sparse"],
-                "registered": sparse["registered"],
-                "originals": {
-                    im["id"]: im["original"]
-                    for im in packet["images"]
-                    if im["id"] in sparse["registered"]
-                },
-            },
-        )
+        work.publish("geo", geometry_packet(root, packet, sparse, maps))
         sparse = work.load_scene()
     return build_surface(workspace, tools, maps, sparse, stats)
 
@@ -109,7 +155,8 @@ def build_dense(work, packet, stats):
             ["depth_pass.mvs"],
         )
     with stage(work, "consistency"):
-        maps = check_depths(directory, registered, stats)
+        corrected = pycolmap.Reconstruction(directory / "undistorted/sparse")
+        maps = check_depths(directory, registered, stats, corrected=corrected)
         checksums = fingerprints(directory)
     with stage(work, "fusion"):
         execute(

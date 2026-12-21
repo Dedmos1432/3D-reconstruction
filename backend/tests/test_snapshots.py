@@ -102,6 +102,51 @@ class SnapshotTests(IsolatedAsyncioTestCase):
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
             self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
 
+    async def test_img_matches_frozen_order_hashes_parameters_and_pass(self):
+        await self.start()
+        self.projects.include("p", "b", False)
+        self.assertEqual(self.store.claim(), "r1")
+        _, config = self.store.inputs("r1")
+        params = config.model_dump()
+        images = [
+            {"photo_id": k, "sha256": hashlib.sha256(jpeg(i)).hexdigest()}
+            for i, k in enumerate("abc")
+        ]
+        matches = self.store.matches_inputs
+        self.assertTrue(matches("r1", 1, images, params))
+        self.assertFalse(matches("r1", 2, images, params))
+        self.assertFalse(matches("r1", 1, images[::-1], params))
+        self.assertFalse(matches("r1", 1, images, {**params, "max_image_size": 2400}))
+        images[0]["sha256"] = images[1]["sha256"]
+        self.assertFalse(matches("r1", 1, images, params))
+
+    async def test_insufficient_parallax_retains_photo_ids_without_model(self):
+        self.projects.create("plane", "Плоская сцена")
+        pixels = np.random.default_rng(17).integers(0, 256, (480, 640), dtype=np.uint8)
+        for i, key in enumerate("xyz"):
+            stream = BytesIO()
+            Image.fromarray(np.roll(pixels, i * 8, axis=1)).save(stream, "JPEG")
+            stream.seek(0)
+            self.projects.add("plane", key, stream)
+        self.url = "/api/projects/plane/runs"
+        self.assertEqual((await self.start(ids="xyz")).status_code, 202)
+        self.queue.start()
+        try:
+            await asyncio.to_thread(self.queue.wait_idle, 60)
+        finally:
+            await asyncio.to_thread(self.queue.close)
+        state = self.store.status("r1")
+        self.assertEqual(state["status"], "ERROR")
+        self.assertEqual(state["currentStage"], "SFM")
+        error = state["error"]
+        self.assertEqual(error["code"], "triangulation_failed")
+        self.assertIn("параллакс", error["action"])
+        self.assertEqual(error["details"]["photoIds"], list("xyz"))
+        self.assertEqual(error["details"]["passNumber"], 1)
+        self.assertEqual(error["details"]["attempts"], 3)
+        self.assertIsNone(state["modelUrl"])
+        self.assertFalse((self.store.folder("r1") / "mvs").exists())
+
     async def test_damaged_original_reports_frame_without_retry(self):
         self.assertEqual((await self.start()).status_code, 202)
         with self.projects.transaction(write=False) as db:

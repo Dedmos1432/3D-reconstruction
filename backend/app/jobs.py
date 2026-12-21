@@ -80,6 +80,14 @@ def finish(store: RunStore, run: str, result: dict):
         error = result["error"]
         if error["code"] == "insufficient_connectivity":
             error = connectivity_error(result, keys)
+        elif error.get("details", {}).get("photo_ids"):
+            details = dict(error["details"])
+            ids = details.pop("photo_ids")
+            details.update(
+                photoIds=[keys[key] for key in ids if key in keys],
+                passNumber=state["passNumber"],
+            )
+            error = {**error, "details": details}
         elif error.get("details", {}).get("photo_id") in keys:
             details = dict(error["details"])
             local = details.pop("photo_id")

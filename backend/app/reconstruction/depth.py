@@ -1,4 +1,4 @@
-"""Контроль REC_002 для бинарных карт глубины OpenMVS 2.4.0."""
+"""Контроль REC_003 для бинарных карт глубины OpenMVS 2.4.0."""
 
 import hashlib
 import struct
@@ -23,6 +23,7 @@ class DepthMap:
     center: np.ndarray
     depth: np.ndarray
     offset: int
+    filename: str | None = None
 
     @classmethod
     def read(cls, path: Path):
@@ -56,7 +57,7 @@ class DepthMap:
                 raise ValueError("Неполный файл глубины.")
             depth = np.fromfile(src, dtype="<f4", count=w * h).reshape(h, w)
         depth[~np.isfinite(depth) | (depth <= 0)] = 0
-        return cls(image_id, name, k, rotation, center, depth, offset)
+        return cls(image_id, name, k, rotation, center, depth, offset, path.name)
 
     def project(self, xyz):
         camera = (xyz - self.center) @ self.rotation.T
@@ -117,7 +118,39 @@ def fingerprints(directory: Path) -> dict[str, str]:
     return hashes
 
 
-def check_depths(directory: Path, registered: dict[int, str], stats: dict):
+def check_calibration(view, corrected):
+    """У COLMAP центр первого пикселя (0.5, 0.5), у DMAP он (0, 0)."""
+    camera = corrected.camera
+    h, w = view.depth.shape
+    k = (
+        np.diag([w / camera.width, h / camera.height, 1.0])
+        @ camera.calibration_matrix()
+    )
+    k[:2, 2] -= 0.5
+    if (
+        view.name != corrected.name
+        or not np.allclose(k, view.k, atol=1e-4, rtol=0)
+        or not np.allclose(
+            corrected.cam_from_world().rotation.matrix(),
+            view.rotation,
+            atol=1e-7,
+            rtol=0,
+        )
+        or not np.allclose(
+            corrected.projection_center(), view.center, atol=1e-7, rtol=1e-7
+        )
+    ):
+        raise PipelineError(
+            "depth_camera_mismatch",
+            "Карта глубины не соответствует камере.",
+            "Повторите построение с исходными снимками и проверьте калибровку.",
+            image_id=view.image_id,
+        )
+
+
+def check_depths(
+    directory: Path, registered: dict[int, str], stats: dict, *, corrected=None
+):
     files = sorted(directory.glob("depth*.dmap"))
     maps = [DepthMap.read(path) for path in files]
     if len(maps) != len(registered) or {m.image_id: m.name for m in maps} != registered:
@@ -127,7 +160,11 @@ def check_depths(directory: Path, registered: dict[int, str], stats: dict):
             "Добавьте перекрывающиеся снимки с разных позиций и проверьте файлы.",
             expected=len(registered),
             actual=len(maps),
+            missing_image_ids=sorted(set(registered) - {m.image_id for m in maps}),
         )
+    if corrected is not None:
+        for view in maps:
+            check_calibration(view, corrected.image(view.image_id))
     raw = directory / "raw_depth"
     raw.mkdir()
     stats["depth_maps"] = []

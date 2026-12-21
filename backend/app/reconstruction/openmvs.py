@@ -9,6 +9,7 @@ import numpy as np
 import pycolmap
 from PIL import Image, ImageOps
 
+from .calibration import set_intrinsics, to_working
 from .models import PipelineError
 
 TOOLS = ("InterfaceCOLMAP", "DensifyPointCloud", "ReconstructMesh", "TextureMesh")
@@ -103,12 +104,19 @@ def undistort(root: Path, packet: dict) -> dict[int, str]:
         rgb.info.clear()
         rgb.save(full / view.name)
         camera = view.camera
-        # В M4 каждая фотография имеет собственную камеру SIMPLE_RADIAL.
+        if (
+            list(rgb.size) != source["oriented_size"]
+            or (camera.width, camera.height) != (source["width"], source["height"])
+            or camera.camera_id != source["camera_id"]
+        ):
+            raise ValueError("Неверное разрешение исходной камеры.")
         if rgb.size != (camera.width, camera.height):
-            scale = np.array(rgb.size) / (camera.width, camera.height)
-            camera.rescale(*rgb.size)
+            # Результат SfM остаётся в рабочем масштабе. Здесь меняем только копию.
+            inverse = np.linalg.inv(to_working(source, "oriented"))
+            set_intrinsics(camera, inverse @ camera.calibration_matrix())
+            camera.width, camera.height = rgb.size
             for point in view.points2D:
-                point.xy = point.xy * scale
+                point.xy = inverse[:2, :2] @ point.xy
 
     calibrated = directory / "calibrated"
     calibrated.mkdir()
@@ -121,7 +129,40 @@ def undistort(root: Path, packet: dict) -> dict[int, str]:
     if set(corrected.reg_image_ids()) != set(registered):
         raise ValueError("Неполный набор камер после коррекции.")
     for image_id, name in registered.items():
-        camera = corrected.image(image_id).camera
+        rectified = corrected.image(image_id)
+        view = model.image(image_id)
+        camera = rectified.camera
+        if rectified.name != name or not np.allclose(
+            view.cam_from_world().matrix(),
+            rectified.cam_from_world().matrix(),
+            rtol=0,
+            atol=1e-8,
+        ):
+            raise PipelineError(
+                "camera_mismatch",
+                "После коррекции изменилась привязка камеры.",
+                "Проверьте параметры и файлы снимка.",
+                photo_id=inputs[image_id]["id"],
+            )
+        # Независимая сверка проекции K[R|t] с преобразованием искажённого кадра.
+        xyz = np.array(
+            [model.point3D(p.point3D_id).xyz for p in view.points2D if p.has_point3D()]
+        )
+        rays = view.cam_from_world() * xyz
+        uv = view.camera.img_from_cam(rays)
+        expected = camera.img_from_cam(
+            np.column_stack((view.camera.cam_from_img(uv), np.ones(len(uv))))
+        )
+        projected = (rectified.cam_from_world() * xyz) @ camera.calibration_matrix().T
+        if not np.allclose(
+            expected, projected[:, :2] / projected[:, 2, None], atol=1e-4, rtol=0
+        ):
+            raise PipelineError(
+                "projection_mismatch",
+                "Проекции камеры не согласованы после коррекции.",
+                "Проверьте калибровку и добавьте другие ракурсы.",
+                photo_id=inputs[image_id]["id"],
+            )
         with Image.open(target / "images" / name) as image:
             if (
                 image.size != (camera.width, camera.height)

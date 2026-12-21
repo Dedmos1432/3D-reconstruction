@@ -24,13 +24,45 @@ def filter_dense(directory: Path, maps: list[DepthMap], stats: dict) -> None:
         dtype=bool,
         count=len(rows),
     )
+    observations = []
+    accepted = 0
     for start in range(0, len(rows), BATCH):
         block = slice(start, start + BATCH)
         points = xyz[block]
         support = np.zeros(len(points), dtype=np.int32)
+        visible = []
         for view in maps:
-            support += view.supported(*view.project(points))
+            uv, z = view.project(points)
+            mask = view.supported(uv, z)
+            support += mask
+            visible.append(mask)
         keep[block] &= support >= 2
+        # Индекс в dense.ply присваивается после отсева. Индексы камер PLY
+        # OpenMVS и зарегистрированные image_id COLMAP могут различаться.
+        dense_ids = accepted + np.cumsum(keep[block]) - 1
+        accepted += int(keep[block].sum())
+        for view, mask in zip(maps, visible, strict=True):
+            seen = mask & keep[block]
+            if not seen.any():
+                continue
+            uv, z = view.project(points[seen])
+            x, y = (uv + 0.5).astype(np.int32).T
+            records = np.empty(
+                len(z),
+                dtype=[
+                    ("point_index", "<u4"),
+                    ("image_id", "<u4"),
+                    ("x", "<u4"),
+                    ("y", "<u4"),
+                    ("z_projected", "<f8"),
+                    ("z_map", "<f4"),
+                ],
+            )
+            records["point_index"] = dense_ids[seen]
+            records["image_id"] = view.image_id
+            records["x"], records["y"] = x, y
+            records["z_projected"], records["z_map"] = z, view.depth[y, x]
+            observations.append(records)
     stats.update(fused_points=len(rows), dense_points=int(keep.sum()))
     if not keep.any():
         raise PipelineError(
@@ -40,6 +72,9 @@ def filter_dense(directory: Path, maps: list[DepthMap], stats: dict) -> None:
         )
     cloud["vertex"].data = rows[keep]
     cloud.write(directory / "dense.ply")
+    np.save(
+        directory / "observations.npy", np.concatenate(observations), allow_pickle=False
+    )
 
 
 def valid_triangles(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:

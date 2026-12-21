@@ -6,11 +6,15 @@ from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase, skipUnless
 
 import httpx
+import numpy as np
 import pycolmap
 from PIL import Image, ImageOps
+from plyfile import PlyData
 
 from app.main import app
+from app.reconstruction.depth import DepthMap, check_calibration
 from app.reconstruction.glb import validate_glb
+from app.reconstruction.models import PipelineError
 
 
 class SfmApiTests(IsolatedAsyncioTestCase):
@@ -87,6 +91,55 @@ class SfmApiTests(IsolatedAsyncioTestCase):
                     (image.camera.width, image.camera.height),
                     ImageOps.exif_transpose(original).size,
                 )
+
+        geo = json.loads((root / "geo.json").read_text(encoding="utf8"))
+        self.assertEqual((geo["runId"], geo["passNumber"]), (root.name, 1))
+        self.assertEqual(set(geo["originals"]), set(result["registered"]))
+        self.assertEqual({f["id"] for f in geo["frames"]}, set(geo["registered"]))
+        self.assertTrue((root / geo["cloud"]).is_file())
+        sfm = json.loads((root / geo["sparse_observations"]).read_text(encoding="utf8"))
+        self.assertTrue(all(len(p["observations"]) >= 2 for p in sfm["points"]))
+        dense = PlyData.read(root / geo["dense"], mmap=False)["vertex"].data
+        xyz = np.column_stack([dense[k] for k in ("x", "y", "z")])
+        obs = np.load(root / geo["dense_observations"], allow_pickle=False)
+        self.assertEqual(len(xyz), result["stats"]["dense_points"])
+        self.assertTrue(np.isfinite(xyz).all())
+        self.assertEqual(set(np.unique(obs["image_id"])), set(cameras.reg_image_ids()))
+        self.assertLess(int(obs["point_index"].max()), len(xyz))
+        self.assertTrue(
+            (np.bincount(obs["point_index"], minlength=len(xyz)) >= 2).all()
+        )
+        model = pycolmap.Reconstruction(directory / "undistorted/sparse")
+        for frame in geo["frames"]:
+            idx = frame["image_id"]
+            source = frame["camera"]
+            k = np.array(source["K"])
+            inverse = np.linalg.inv(frame["oriented_to_working"])
+            self.assertGreater(inverse[0, 0], 1)
+            np.testing.assert_allclose(
+                cameras.image(idx).camera.calibration_matrix(), inverse @ k
+            )
+            self.assertTrue((root / frame["original"]).is_file())
+            self.assertTrue((root / frame["undistorted"]["image"]).is_file())
+            view = DepthMap.read(root / frame["depth"]["file"])
+            self.assertEqual(view.name, model.image(idx).name)
+            part = obs[obs["image_id"] == idx]
+            indices = part["point_index"]
+            self.assertEqual(len(indices), len(np.unique(indices)))
+            uv, z = view.project(xyz[indices])
+            np.testing.assert_array_equal(
+                (uv + 0.5).astype(np.uint32), np.column_stack([part["x"], part["y"]])
+            )
+            np.testing.assert_allclose(z, part["z_projected"])
+            np.testing.assert_array_equal(
+                view.depth[part["y"], part["x"]], part["z_map"]
+            )
+            self.assertTrue((z > 0).all() and (part["z_map"] > 0).all())
+            self.assertTrue((np.abs(z - part["z_map"]) / z <= 0.01).all())
+            view.k[0, 2] += 0.5
+            with self.assertRaises(PipelineError) as error:
+                check_calibration(view, model.image(idx))
+            self.assertEqual(error.exception.error["code"], "depth_camera_mismatch")
 
     async def test_invalid_config_does_not_start_worker(self):
         response = await self.client.post("/sfm", data={"config": '{"ratio":1.8}'})

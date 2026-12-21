@@ -1,8 +1,10 @@
+import hashlib
 from itertools import combinations
 from pathlib import Path
 
 import pycolmap as colmap
 
+from .calibration import set_intrinsics, working_intrinsics
 from .feature_extraction import extract
 from .geometry_verification import components, homography, verify
 from .matching import match
@@ -21,13 +23,14 @@ def _save_features(db, image: dict, features: Features):
             photo_id=image["id"],
         )
     camera = db.read_camera(row.camera_id)
-    camera.focal_length = image["initial_focal_px"]
+    set_intrinsics(camera, working_intrinsics(image))
     camera.has_prior_focal_length = image["focal_35mm"] is not None
     db.update_camera(camera)
     image.update(
         image_id=row.image_id,
         camera_id=row.camera_id,
         initial_camera=camera.params.tolist(),
+        camera_model=camera.model_name,
         feature_count=len(features.xy),
     )
     db.write_keypoints(row.image_id, features.xy)
@@ -95,6 +98,11 @@ def build_graph(root: Path, packet: dict, config: RunConfig) -> None:
                 )
                 db.write_two_view_geometry(*ids, geometry)
 
+    with database.open("rb") as stream:
+        packet["database_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+    packet["coordinate_space"] = "working"
+    models = {im["camera_model"] for im in images}
+    packet["camera_model"] = next(iter(models)) if len(models) == 1 else "PER_IMAGE"
     isolated, groups = components(features, edges)
     excluded = []
     for image in images:

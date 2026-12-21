@@ -11,9 +11,10 @@ import numpy as np
 from PIL import Image
 
 from app.reconstruction.export import pack_obj, to_gltf
-from app.reconstruction.full import finish_model
+from app.reconstruction.full import build_surface
 from app.reconstruction.glb import _chunks, validate_glb
 from app.reconstruction.models import PipelineError
+from app.reconstruction.workspace import Workspace
 
 
 def encode(doc, binary):
@@ -150,31 +151,21 @@ class GlbTests(TestCase):
 
     def test_bad_package_does_not_publish_model(self):
         prefix = "app.reconstruction.full."
-        tools = {
-            k: k
-            for k in (
-                "InterfaceCOLMAP",
-                "DensifyPointCloud",
-                "ReconstructMesh",
-                "TextureMesh",
-            )
-        }
+        tools = {name: name for name in ("ReconstructMesh", "TextureMesh")}
 
         def corrupt(obj, path, camera, stats):
             path.write_bytes(b"partial")
 
         with (
-            patch(prefix + "find_tools", return_value=tools),
-            patch(prefix + "undistort"),
             patch(prefix + "execute"),
-            patch(prefix + "check_depths"),
             patch(prefix + "check_atlases"),
-            patch(prefix + "filter_dense"),
             patch(prefix + "filter_mesh"),
             patch(prefix + "pack_obj", side_effect=corrupt),
             self.assertRaises(PipelineError) as error,
         ):
-            finish_model(self.root, {}, {"cameras": [self.camera]}, {})
+            build_surface(
+                Workspace(self.root), tools, [], {"cameras": [self.camera]}, {}
+            )
         self.assertEqual(error.exception.error["code"], "invalid_glb")
         self.assertEqual((self.root / "stage.txt").read_text(), "validation")
         self.assertFalse((self.root / "model.glb").exists())

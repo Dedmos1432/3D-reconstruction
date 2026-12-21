@@ -1,16 +1,19 @@
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import numpy as np
 import pycolmap as colmap
 
+from .img_validation import validate_img
 from .models import PipelineError, RunConfig
 from .quality import filter_model
+from .workspace import Workspace
 
 
 def mapper_options(config: RunConfig, names: list[str]):
     options = colmap.IncrementalPipelineOptions()
     options.image_names = names
+    options.init_num_trials = 1
+    options.extract_colors = False  # Цвета читаются после выбора единственной модели.
     options.min_num_matches = config.min_inliers
     # Не маскируем распад сцены выбором самого большого результата.
     options.multiple_models = True
@@ -65,6 +68,8 @@ def camera_record(image, photo_id: str) -> dict:
         not all(np.isfinite(v).all() for v in (camera.params, k, r, t))
         or k[0, 0] <= 0
         or k[1, 1] <= 0
+        or not np.allclose(r.T @ r, np.eye(3), atol=1e-7)
+        or not np.isclose(np.linalg.det(r), 1, atol=1e-7)
     ):
         raise PipelineError(
             "invalid_camera",
@@ -87,7 +92,86 @@ def camera_record(image, photo_id: str) -> dict:
     }
 
 
-def reconstruct(root: Path, packet: dict, config: RunConfig, stats: dict) -> dict:
+def map_scene(root, packet, options, stats):
+    """Один вызов COLMAP на неупорядоченную пару, без перезапуска run()."""
+    images = {im["id"]: im["image_id"] for im in packet["images"]}
+    candidates = sorted(
+        (pair for pair in packet["pairs"] if pair["connected"]),
+        key=lambda pair: (-pair["confirmed"], pair["images"]),
+    )
+    with colmap.Database.open(root / packet["database"]) as db:
+        cache = colmap.DatabaseCache.create(
+            db,
+            colmap.DatabaseCacheOptions(
+                min_num_matches=options.min_num_matches,
+                image_names=set(options.image_names),
+            ),
+        )
+    attempts = stats["initial_pairs"] = []
+    tried = set()
+    selected = None
+    registered = set()
+    for pair in candidates:
+        key = tuple(sorted(images[tag] for tag in pair["images"]))
+        if key in tried or registered.intersection(key):
+            continue
+        tried.add(key)
+        options.init_image_id1, options.init_image_id2 = key
+        manager = colmap.ReconstructionManager()
+        pipeline = colmap.IncrementalPipeline(options, cache, manager)
+        mapper = colmap.IncrementalMapper(cache)
+        status = pipeline.reconstruct(mapper, options.get_mapper(), False)
+        record = {
+            "images": pair["images"],
+            "image_ids": list(key),
+            "status": status.name,
+            "accepted": False,
+        }
+        attempts.append(record)
+        if not manager.size():
+            record["reason"] = "initialization_rejected"
+            continue
+        model = manager.get(0)
+        record["registered"] = model.num_reg_images()
+        if manager.size() > 1 or (
+            registered and registered.isdisjoint(model.reg_image_ids())
+        ):
+            raise PipelineError(
+                "multiple_models",
+                "Восстановлены две отдельные сцены.",
+                "Доснимите переход между частями помещения с общими деталями.",
+            )
+        if (
+            selected is not None
+            or model.num_reg_images() < 3
+            or model.num_points3D() == 0
+        ):
+            record["reason"] = (
+                "no_independent_scene" if selected else "insufficient_reconstruction"
+            )
+            continue
+        selected = model
+        record["accepted"] = True
+        registered = set(model.reg_image_ids())
+        if len(registered) == len(options.image_names):
+            break
+    if selected is None:
+        raise PipelineError(
+            "triangulation_failed",
+            "Ни одна начальная пара не дала устойчивую сцену с тремя камерами.",
+            "Смените точку съёмки для большего параллакса, сохранив общие детали.",
+            photo_ids=packet["eligible"],
+            attempts=len(attempts),
+        )
+    return selected
+
+
+def reconstruct(
+    root: Path, packet: dict, config: RunConfig, stats: dict, *, work=None
+) -> dict:
+    validate_img(work or Workspace(root), packet, config)
+    if work is not None:
+        work.stage("sfm")
     active = {
         im["image_id"]: im for im in packet["images"] if im["id"] in packet["eligible"]
     }
@@ -102,13 +186,11 @@ def reconstruct(root: Path, packet: dict, config: RunConfig, stats: dict) -> dic
     stats["initial_pair_min_angle_deg"] = options.mapper.init_min_tri_angle
     stats["initial_pair_min_inliers"] = options.mapper.init_min_num_inliers
     stats["absolute_pose_min_inliers"] = options.mapper.abs_pose_min_num_inliers
-    with TemporaryDirectory(dir=root) as temp:
-        models = colmap.incremental_mapping(
-            root / packet["database"], root / "images", temp, options=options
-        )
-    stats["models"] = len(models)
-    stats["registered_per_model"] = [m.num_reg_images() for m in models.values()]
-    model = require_model(models)
+    model = map_scene(root, packet, options, stats)
+    stats["models"] = 1
+    stats["registered_per_model"] = [model.num_reg_images()]
+    require_model({0: model})
+    model.extract_colors_for_all_images(root / "images", num_threads=2)
     stats["points_before_validation"] = model.num_points3D()
 
     adjustment = colmap.BundleAdjustmentOptions()
@@ -118,7 +200,9 @@ def reconstruct(root: Path, packet: dict, config: RunConfig, stats: dict) -> dic
     colmap.bundle_adjustment(model, adjustment)
     registered = sorted(model.reg_image_ids())
     cameras = [camera_record(model.image(i), active[i]["id"]) for i in registered]
-    points = filter_model(model, config, stats)
+    points = filter_model(
+        model, config, stats, photo_ids={i: active[i]["id"] for i in registered}
+    )
     stats["registered"] = len(registered)
     sparse = root / "sparse"
     sparse.mkdir()

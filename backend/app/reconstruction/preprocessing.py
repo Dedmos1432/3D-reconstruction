@@ -1,3 +1,4 @@
+import hashlib
 import math
 from contextlib import nullcontext
 from pathlib import Path
@@ -72,6 +73,12 @@ def prepare(photo: PhotoInput, photo_id: str, root: Path, config: RunConfig) -> 
     pixels.thumbnail((config.max_image_size,) * 2, Image.Resampling.LANCZOS)
     pixels.save(working)
     width, height = pixels.size
+    with working.open("rb") as stream:
+        working_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    # EXIF относится к исходному кадру. При его отсутствии используем
+    # начальное приближение уже в рабочей системе координат.
+    cw, ch = original_size if focal35 else (width, height)
+    focal = max(cw, ch) * (focal35 / 36 if focal35 else 1.2)
     pixels.thumbnail((384, 384), Image.Resampling.LANCZOS)
     pixels.save(thumbnail, quality=88)
     return {
@@ -79,6 +86,14 @@ def prepare(photo: PhotoInput, photo_id: str, root: Path, config: RunConfig) -> 
         "name": photo.name,
         "photo_id": photo.photo_id or photo_id,
         "sha256": digest,
+        "working_sha256": working_digest,
+        "calibration": {
+            "space": "original" if focal35 else "working",
+            "fx": focal,
+            "fy": focal,
+            "cx": cw / 2,
+            "cy": ch / 2,
+        },
         "original": original.relative_to(root).as_posix(),
         "working": working.relative_to(root).as_posix(),
         "thumbnail": thumbnail.relative_to(root).as_posix(),

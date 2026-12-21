@@ -65,6 +65,12 @@ def compute(root: Path, *, full: bool = False, managed: bool = False) -> None:
     sparse = None
     try:
         cv2.setNumThreads(2)
+        if packet.get("runId") != work.run or packet.get("passNumber") != work.pass_no:
+            raise PipelineError(
+                "invalid_img",
+                "Исходные данные другого запуска или прохода.",
+                "Повторите обработку снимков выбранного проекта.",
+            )
         build_graph(root, packet, config)
         stats.update(
             features=sum(i["feature_count"] for i in packet["images"]),
@@ -86,13 +92,23 @@ def compute(root: Path, *, full: bool = False, managed: bool = False) -> None:
             raise
         finally:
             work.publish("img", packet)
-        stage = "sfm"
+        stage = "img_validation"
         work.stage(stage)
-        packet = work.load("img")
-        sparse = reconstruct(root, packet, config, stats)
+        try:
+            candidate = work.load("img")
+        except (KeyError, TypeError, OSError, ValueError) as exc:
+            raise PipelineError(
+                "invalid_img",
+                "Не удалось прочитать данные текущего прохода.",
+                "Проверьте файлы запуска и повторите обработку.",
+            ) from exc
+        sparse = reconstruct(root, candidate, config, stats, work=work)
+        packet = candidate
+        stage = "sfm"
         if full:
             from .full import finish_model
 
+            sparse.update(runId=work.run, passNumber=work.pass_no)
             save_json(root / "sfm.json", sparse)
             output = finish_model(root, packet, sparse, stats, work=work)
             with (root / output["model"]).open("rb") as model:
@@ -104,6 +120,16 @@ def compute(root: Path, *, full: bool = False, managed: bool = False) -> None:
     except PipelineError as exc:
         if exc.__cause__ is not None:
             traceback.print_exc(file=sys.stderr)
+        details = exc.error["details"]
+        if missing := details.get("missing_image_ids"):
+            details["photo_ids"] = [
+                im["id"] for im in packet["images"] if im.get("image_id") in missing
+            ]
+        if "image_id" in details:
+            for im in packet["images"]:
+                if im.get("image_id") == details["image_id"]:
+                    details["photo_id"] = im["id"]
+                    break
         result = failure(work.run, stage, exc)
     except OSError:
         result = failure(

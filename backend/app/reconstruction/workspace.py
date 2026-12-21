@@ -6,6 +6,7 @@ from pathlib import Path
 STAGES = {
     "preparation": "PREPARATION",
     "matching": "MATCHING",
+    "img_validation": "MATCHING",
     "sfm": "SFM",
     "undistortion": "MVS",
     "conversion": "MVS",
@@ -77,7 +78,12 @@ class Workspace:
         scene = json.loads((self.root / geo["sfm"]).read_text(encoding="utf-8"))
         if (
             scene["registered"] != geo["registered"]
-            or not (self.root / geo["dense"]).is_file()
+            or any(
+                not (self.root / geo[key]).is_file()
+                for key in ("dense", "cloud", "dense_observations")
+            )
+            or {frame["id"] for frame in geo["frames"]} != set(scene["registered"])
+            or (scene["runId"], scene["passNumber"]) != (self.run, self.pass_no)
             or any(not (self.root / key).is_file() for key in geo["originals"].values())
         ):
             raise ValueError("Неполные данные сцены.")

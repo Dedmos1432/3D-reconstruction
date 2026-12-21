@@ -16,6 +16,7 @@ from PIL import Image
 from app.reconstruction.geometry_verification import symmetric_errors
 from app.reconstruction.models import PhotoInput, RunConfig
 from app.reconstruction.pipeline import run_sfm
+from app.reconstruction.quality import filter_model
 
 
 @skipUnless(os.getenv("SFM_TEST_IMAGES"), "Укажите папку JPEG в SFM_TEST_IMAGES")
@@ -70,6 +71,10 @@ class RealSeriesTests(TestCase):
         self.assertEqual(len(result["registered"]), len(result["cameras"]))
         self.assertGreaterEqual(len(result["registered"]), 3)
         self.assertEqual(result["stats"]["models"], 1)
+        attempts = result["stats"]["initial_pairs"]
+        unique = {tuple(sorted(a["image_ids"])) for a in attempts}
+        self.assertEqual(len(unique), len(attempts))
+        self.assertEqual(sum(a["accepted"] for a in attempts), 1)
         self.assertIn(
             "isolated.jpg",
             [im["name"] for im in result["unregistered"] if im["code"] == "isolated"],
@@ -133,7 +138,15 @@ class RealSeriesTests(TestCase):
             point = model.point3D(record["id"])
             np.testing.assert_allclose(point.xyz, record["xyz"])
             centers = []
+            saved = {
+                (o["image_id"], o["point2D_idx"]): o for o in record["observations"]
+            }
+            self.assertEqual(len(saved), len(point.track.elements))
             for obs in point.track.elements:
+                item = saved[obs.image_id, obs.point2D_idx]
+                self.assertEqual(ids[item["photo_id"]], obs.image_id)
+                self.assertGreater(item["depth"], 0)
+                self.assertLessEqual(item["error_px"], 4)
                 image = model.image(obs.image_id)
                 self.assertGreater((image.cam_from_world() * point.xyz)[2], 0)
                 error = (
@@ -142,9 +155,39 @@ class RealSeriesTests(TestCase):
                 self.assertLessEqual(
                     np.linalg.norm(error), config.reprojection_error_px
                 )
+                self.assertAlmostEqual(
+                    item["error_px"], float(np.linalg.norm(error)), places=6
+                )
+                np.testing.assert_array_equal(
+                    item["xy"], image.point2D(obs.point2D_idx).xy
+                )
                 centers.append(image.projection_center())
             angle = max(
                 pycolmap.calculate_triangulation_angle(a, b, point.xyz)
                 for a, b in combinations(centers, 2)
             )
             self.assertGreaterEqual(math.degrees(angle), config.min_angle_deg)
+            self.assertAlmostEqual(math.degrees(angle), record["max_angle_deg"])
+
+        # Повреждение одного наблюдения реальной точки не уничтожает два других.
+        for item in result["points"]:
+            views = item["observations"]
+            if len(views) < 3:
+                continue
+            a, b = [model.image(v["image_id"]).projection_center() for v in views[:2]]
+            if (
+                math.degrees(pycolmap.calculate_triangulation_angle(a, b, item["xyz"]))
+                < 1
+            ):
+                continue
+            bad = views[-1]
+            model.image(bad["image_id"]).point2D(bad["point2D_idx"]).xy = np.array(
+                [10000.0, 10000.0]
+            )
+            filtered = filter_model(
+                model, config, {}, photo_ids={v: k for k, v in ids.items()}
+            )
+            updated = next(p for p in filtered if p["id"] == item["id"])
+            self.assertEqual(updated["track_length"], len(views) - 1)
+            self.assertTrue(model.is_valid())
+            break

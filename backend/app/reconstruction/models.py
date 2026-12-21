@@ -14,8 +14,8 @@ class RunConfig(BaseModel):
     ratio: float = Field(0.8, gt=0, le=0.8)
     min_inliers: int = Field(15, ge=15)
     geometry_error_px: float = Field(2.0, gt=0, le=2)
-    min_angle_deg: float = Field(1.0, gt=0, le=90)
-    reprojection_error_px: float = Field(4.0, gt=0)
+    min_angle_deg: float = Field(1.0, ge=1, le=90)
+    reprojection_error_px: float = Field(4.0, gt=0, le=4)
     use_two_view_tracks: bool = True
     max_image_size: int = Field(1600, ge=64, le=8192)
     max_features: int = Field(8192, ge=8, le=8192)
