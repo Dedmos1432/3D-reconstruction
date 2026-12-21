@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import os
 import sqlite3
 from io import BytesIO
@@ -11,8 +12,11 @@ from unittest.mock import patch
 import httpx
 from PIL import Image
 
-from app.jobs import JobQueue
+from app.jobs import JobQueue, finish
 from app.main import app
+from app.reconstruction.mesh_check import check_surface
+from app.reconstruction.models import PipelineError
+from app.reconstruction.pipeline import failure
 
 
 def form(run="r1", project="project", levels=(20, 90, 190)):
@@ -87,6 +91,17 @@ class JobTests(IsolatedAsyncioTestCase):
                 row = db.execute("SELECT * FROM runs").fetchone()
                 self.assertTrue((self.root / row["img_key"]).is_file())
                 self.assertTrue((self.root / row["geo_key"]).is_file())
+                path = (self.root / row["geo_key"]).with_name("result.json")
+                result = json.loads(path.read_text(encoding="utf8"))
+                check = result["stats"]["mesh_check"]
+                self.assertEqual(check["reason"], "consistent")
+                self.assertGreaterEqual(check["m"], 15)
+                self.assertGreaterEqual(check["k"] * 5, check["m"] * 4)
+                counts = db.execute(
+                    "SELECT checked_points,matched_points FROM models WHERE run_id=?",
+                    (row["id"],),
+                ).fetchone()
+                self.assertEqual(tuple(counts), (check["m"], check["k"]))
                 self.assertEqual(
                     db.execute("SELECT count(*) FROM models").fetchone()[0], 1
                 )
@@ -169,6 +184,34 @@ class JobTests(IsolatedAsyncioTestCase):
             )
         finally:
             await asyncio.to_thread(recovered.close)
+
+    async def test_rejected_mesh_keeps_diagnostics_after_restart(self):
+        self.assertEqual((await self.post(form())).status_code, 202)
+        store = self.queue.store
+        self.assertEqual(store.claim(), "r1")
+        store.checkpoint("r1", 1, "MESH_GENERATION")
+        registered = ["p000001", "p000002", "p000003"]
+        sparse = {"points": [], "cameras": [], "registered": registered}
+        with self.assertRaises(PipelineError) as error:
+            check_surface([], [], sparse, {})
+        result = failure("r1", "mesh_verification", error.exception)
+        result.update(passNumber=1, registered=registered)
+        finish(store, "r1", result)
+        app.state.jobs = JobQueue(self.root)
+        state = (await self.client.get(self.url + "/r1")).json()
+        self.assertEqual(state["status"], "ERROR")
+        self.assertEqual(state["currentStage"], "MESH_GENERATION")
+        self.assertEqual(state["error"]["code"], "mesh_verification_failed")
+        details = state["error"]["details"]
+        self.assertEqual(details["reason"], "too_few_points")
+        self.assertEqual((details["m"], details["k"]), (0, 0))
+        self.assertEqual(details["photoIds"], state["photoIds"])
+        self.assertEqual(details["passNumber"], 1)
+        self.assertIsNone(state["modelId"])
+        self.assertIsNone(state["modelUrl"])
+        self.assertEqual(
+            (await self.client.get(self.url + "/r1/model")).status_code, 409
+        )
 
     async def test_interrupted_worker_never_publishes_partial_model(self):
         await self.post(form())

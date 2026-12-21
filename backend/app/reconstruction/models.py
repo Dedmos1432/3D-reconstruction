@@ -44,6 +44,20 @@ class Features:
     descriptors: np.ndarray
 
 
+MIN_MESH_POINTS = 15
+
+
+def mesh_decision(m: int, k: int) -> str:
+    """Одинаковый критерий для расчёта и регистрации после перезапуска."""
+    if type(m) is not int or type(k) is not int or not 0 <= k <= m:
+        raise ValueError("Недопустимые счётчики проверки поверхности.")
+    if m < MIN_MESH_POINTS:
+        return "too_few_points"
+    if 5 * k < 4 * m:
+        return "mesh_mismatch"
+    return "consistent"
+
+
 class PipelineError(Exception):
     def __init__(self, code: str, message: str, action: str, **details):
         super().__init__(message)

@@ -18,7 +18,7 @@ from .errors import (
 )
 from .jpeg import MAX_PHOTOS, same_bytes
 from .projects import ProjectStore
-from .reconstruction.models import PhotoInput, RunConfig
+from .reconstruction.models import PhotoInput, RunConfig, mesh_decision
 
 
 def encode(data):
@@ -351,13 +351,23 @@ class RunStore:
                     self.folder(run, row["pass_no"]) / "model.glb"
                 ):
                     raise conflict()
+                report = model["mesh_check"]
+                m, k = report["m"], report["k"]
+                if (
+                    report["reason"] != "consistent"
+                    or mesh_decision(m, k) != "consistent"
+                ):
+                    raise conflict()
                 db.execute(
-                    "INSERT INTO models(run_id,file_key,size,sha256) VALUES(?,?,?,?)",
+                    """INSERT INTO models(run_id,file_key,size,sha256,checked_points,matched_points)
+                       VALUES(?,?,?,?,?,?)""",
                     (
                         number,
                         model["file"].relative_to(self.work).as_posix(),
                         model["size"],
                         model["sha256"],
+                        m,
+                        k,
                     ),
                 )
             db.execute(

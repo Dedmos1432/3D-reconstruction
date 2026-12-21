@@ -15,6 +15,7 @@ STAGES = {
     "fusion": "MVS",
     "filtering": "MVS",
     "mesh": "MESH_GENERATION",
+    "mesh_verification": "MESH_GENERATION",
     "texturing": "TEXTURING",
     "packaging": "SAVING",
     "validation": "SAVING",

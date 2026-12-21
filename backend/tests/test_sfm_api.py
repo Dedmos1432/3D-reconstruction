@@ -64,6 +64,17 @@ class SfmApiTests(IsolatedAsyncioTestCase):
         self.assertEqual(validate_glb(model), result["stats"]["glb"])
         self.assertGreater(result["stats"]["dense_points"], 0)
         self.assertGreater(result["stats"]["textured_faces"], 0)
+        report = result["stats"]["mesh_check"]
+        self.assertEqual(report["reason"], "consistent")
+        self.assertEqual(report["m"], result["stats"]["points"])
+        self.assertGreaterEqual(report["m"], 15)
+        self.assertGreaterEqual(report["k"] * 5, report["m"] * 4)
+        self.assertEqual(
+            sum(
+                report[key] for key in ("missed", "outside", "occluded", "reprojection")
+            ),
+            report["m"] - report["k"],
+        )
         directory = root / "mvs"
         for name in ("sfm", "img"):
             self.assertTrue((root / f"{name}.json").is_file())

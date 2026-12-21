@@ -117,7 +117,12 @@ def finish(store: RunStore, run: str, result: dict):
         run,
         used=used,
         unused=reasons,
-        model={"file": path, "size": size, "sha256": signature},
+        model={
+            "file": path,
+            "size": size,
+            "sha256": signature,
+            "mesh_check": result["stats"]["mesh_check"],
+        },
     )
 
 

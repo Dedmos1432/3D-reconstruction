@@ -9,6 +9,7 @@ from .calibration import to_working
 from .depth import check_depths, fingerprints
 from .export import pack_obj
 from .glb import validate_glb
+from .mesh_check import check_surface
 from .models import PipelineError
 from .openmvs import (
     MESH_ARGS,
@@ -19,7 +20,7 @@ from .openmvs import (
     find_tools,
     undistort,
 )
-from .surface import filter_dense, filter_mesh
+from .surface import filter_dense, filter_mesh, read_mesh
 from .workspace import Workspace
 
 MESSAGES = {
@@ -30,6 +31,7 @@ MESSAGES = {
     "fusion": "Не удалось объединить карты глубины.",
     "filtering": "Не удалось получить достоверное плотное облако.",
     "mesh": "Не удалось построить подтверждённую поверхность.",
+    "mesh_verification": "Не удалось сверить поверхность с наблюдениями камер.",
     "texturing": "Не удалось назначить текстуры по зарегистрированным снимкам.",
     "packaging": "Не удалось упаковать сетку и текстуры в GLB.",
     "validation": "Не удалось проверить сохранённый GLB.",
@@ -178,6 +180,10 @@ def build_surface(work, tools, maps, sparse, stats):
     with stage(work, "mesh"):
         execute(tools["ReconstructMesh"], directory, MESH_ARGS, ["raw_mesh.ply"])
         filter_mesh(directory, maps, stats)
+    with stage(work, "mesh_verification"):
+        # Читаем именно файл, который далее получит TextureMesh.
+        _, vertices, faces = read_mesh(directory / "mesh.ply")
+        check_surface(vertices, faces, sparse, stats)
     with stage(work, "texturing"):
         execute(
             tools["TextureMesh"],
@@ -186,6 +192,12 @@ def build_surface(work, tools, maps, sparse, stats):
             ["textured.obj", "textured.mtl"],
         )
         check_atlases(directory)
+    return save_model(work, sparse, stats)
+
+
+def save_model(work, sparse, stats):
+    root = work.root
+    directory = root / "mvs"
     candidate = root / "model.pending"
     with stage(work, "packaging"):
         pack_obj(directory / "textured.obj", candidate, sparse["cameras"][0], stats)

@@ -78,7 +78,7 @@ def filter_dense(directory: Path, maps: list[DepthMap], stats: dict) -> None:
 
 
 def valid_triangles(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
-    if faces.ndim != 2 or faces.shape[1] != 3:
+    if faces.dtype.kind not in "iu" or faces.ndim != 2 or faces.shape[1] != 3:
         raise ValueError("Грани должны быть треугольными.")
     if (faces < 0).any() or (faces >= len(vertices)).any():
         raise ValueError("Индекс за пределами массива вершин.")
@@ -117,17 +117,27 @@ def observed_faces(triangles: np.ndarray, maps: list[DepthMap]) -> np.ndarray:
     return keep
 
 
-def filter_mesh(directory: Path, maps: list[DepthMap], stats: dict) -> None:
-    mesh = PlyData.read(
-        directory / "raw_mesh.ply", known_list_len={"face": {"vertex_indices": 3}}
-    )
+def read_mesh(path: Path):
+    """Проверяем в том числе неиспользуемые вершины и длину каждой записи PLY."""
+    mesh = PlyData.read(path, known_list_len={"face": {"vertex_indices": 3}})
     vertex = mesh["vertex"].data
     faces = mesh["face"]["vertex_indices"]
+    if len(vertex) < 3 or len(faces) == 0:
+        raise ValueError("Пустая полигональная сетка.")
+    if faces.dtype.kind == "O":
+        faces = np.stack(faces)
     xyz = coordinates(vertex)
-    keep = valid_triangles(xyz, faces)
+    if not np.isfinite(xyz).all() or not valid_triangles(xyz, faces).all():
+        raise ValueError("Некорректная вершина или вырожденная грань.")
+    return vertex, xyz, faces
+
+
+def filter_mesh(directory: Path, maps: list[DepthMap], stats: dict) -> None:
+    vertex, xyz, faces = read_mesh(directory / "raw_mesh.ply")
+    keep = np.zeros(len(faces), dtype=bool)
     for start in range(0, len(faces), 8192):
         block = slice(start, start + 8192)
-        keep[block] &= observed_faces(xyz[faces[block]], maps)
+        keep[block] = observed_faces(xyz[faces[block]], maps)
     if not keep.any():
         raise PipelineError(
             "empty_mesh",
