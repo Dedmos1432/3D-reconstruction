@@ -35,7 +35,12 @@ def _prepare_inputs(photos: Iterable[PhotoInput], work: Workspace, config: RunCo
                 "В серии больше 80 снимков.",
                 "Исключите лишние фотографии.",
             )
-        image = prepare(photo, f"p{index:06d}", root, config)
+        photo_id = f"p{index:06d}"
+        try:
+            image = prepare(photo, photo_id, root, config)
+        except PipelineError as exc:
+            exc.error["details"]["photo_id"] = photo_id
+            raise
         matches = hashes.setdefault(image["sha256"], [])
         for previous in matches:
             if not same_bytes(root / image["original"], root / previous["original"]):
@@ -68,6 +73,9 @@ def _prepare_inputs(photos: Iterable[PhotoInput], work: Workspace, config: RunCo
             "features": "SIFT",
             "matching": "L2",
             "verification": "F_USAC_DEFAULT",
+            "pixel_center": [0.5, 0.5],
+            "point_index_base": 0,
+            "descriptor_bytes": 128,
         },
     )
 
@@ -107,7 +115,7 @@ def _run(photos, work_dir: Path, config: RunConfig, *, full: bool) -> dict:
                 "Проверьте свободное место и права на запись.",
             ),
         )
-    return process_run(root, photos, config, full=full)
+    return process_run(root, photos, config.first_pass(), full=full)
 
 
 def process_run(
@@ -118,8 +126,61 @@ def process_run(
     full: bool,
     managed: bool = False,
 ) -> dict:
-    """Запуск в уже выделенной папке. У очереди каждый проход хранится отдельно."""
+    """Повторяется только M4, только один раз и до входа в SfM."""
     work = Workspace(root, managed)
+    result = _process_pass(work, photos, config, full)
+    if not (
+        work.pass_no == 1
+        and result.get("stage") == "matching"
+        and result.get("error", {}).get("code") == "insufficient_connectivity"
+        and result.get("stats", {}).get("max_original_side", 0) > 1600
+    ):
+        return result
+
+    if managed:
+        work.store.begin_second_pass(work.run)
+        sources, retry = work.store.inputs(work.run)
+        next_root = work.store.folder(work.run, 2)
+    else:
+        # Потоки multipart уже прочитаны. Берём неизменённые JPEG первого прохода.
+        sources = [
+            PhotoInput(
+                im["name"], root / "originals" / f"{im['id']}.jpg", im["photo_id"]
+            )
+            for im in result["images"]
+        ]
+        retry = config.second_pass()
+        next_root = root / "pass-2"
+
+    try:
+        next_root.mkdir()
+        final = _process_pass(Workspace(next_root, managed), sources, retry, full)
+        if not managed:
+            # CLI и синхронный API разрешают пути относительно корня запуска.
+            save_json(root / "result-pass-1.json", result)
+            for field in ("model", "sfm", "dense", "mesh", "sparse", "cloud"):
+                if field in final:
+                    final[field] = "pass-2/" + final[field]
+            final["img"] = "pass-2/img.json"
+            save_json(root / "result.json", final)
+        return final
+    except OSError:
+        return dict(
+            failure(
+                work.run,
+                "preparation",
+                PipelineError(
+                    "storage_error",
+                    "Не удалось сохранить данные второго прохода.",
+                    "Проверьте свободное место и права на запись.",
+                ),
+            ),
+            passNumber=2,
+        )
+
+
+def _process_pass(work: Workspace, photos, config: RunConfig, full: bool) -> dict:
+    root = work.root
     run_id = work.run
     stage = "preparation"
     try:
@@ -130,7 +191,7 @@ def process_run(
         # Изолируем нативные библиотеки и их глобальные настройки журналов.
         # В команду попадает только путь, построенный сервером.
         command = [sys.executable, "-m", "app.reconstruction.worker", str(root)]
-        if managed:
+        if work.store:
             command.append("--managed")
         if full:
             command.append("--full")

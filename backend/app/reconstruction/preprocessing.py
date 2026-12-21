@@ -67,6 +67,7 @@ def prepare(photo: PhotoInput, photo_id: str, root: Path, config: RunConfig) -> 
         ) from exc
 
     # PNG без метаданных исключает повторный поворот при чтении COLMAP.
+    oriented_width, oriented_height = pixels.size
     pixels.info.clear()
     pixels.thumbnail((config.max_image_size,) * 2, Image.Resampling.LANCZOS)
     pixels.save(working)
@@ -76,12 +77,16 @@ def prepare(photo: PhotoInput, photo_id: str, root: Path, config: RunConfig) -> 
     return {
         "id": photo_id,
         "name": photo.name,
+        "photo_id": photo.photo_id or photo_id,
         "sha256": digest,
         "original": original.relative_to(root).as_posix(),
         "working": working.relative_to(root).as_posix(),
         "thumbnail": thumbnail.relative_to(root).as_posix(),
         "original_size": list(original_size),
         "orientation": orientation,
+        "oriented_size": [oriented_width, oriented_height],
+        "scale_x": width / oriented_width,
+        "scale_y": height / oriented_height,
         "width": width,
         "height": height,
         "focal_mm": focal_mm,

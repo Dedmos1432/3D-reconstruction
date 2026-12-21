@@ -35,6 +35,10 @@ class Workspace:
         self.store = None
         self.run = root.name
         self.pass_no = 1
+        # У диагностического CLI первый проход по-прежнему хранится в корне запуска.
+        if not managed and root.name == "pass-2":
+            self.run = root.parent.name
+            self.pass_no = 2
         if managed:
             from ..runs import RunStore
 

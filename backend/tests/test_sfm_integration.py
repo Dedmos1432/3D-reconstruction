@@ -20,6 +20,36 @@ from app.reconstruction.pipeline import run_sfm
 
 @skipUnless(os.getenv("SFM_TEST_IMAGES"), "Укажите папку JPEG в SFM_TEST_IMAGES")
 class RealSeriesTests(TestCase):
+    def test_second_pass_from_originals_reaches_real_sfm(self):
+        # Серия кухни невелика. Явно уменьшаем первый проход для этого опыта.
+        photos = [
+            PhotoInput(path.name, path)
+            for path in sorted(Path(os.environ["SFM_TEST_IMAGES"]).iterdir())
+            if path.suffix.lower() in {".jpg", ".jpeg"}
+        ]
+        blank = BytesIO()
+        Image.new("L", (1601, 480)).save(blank, "JPEG")
+        blank.seek(0)
+        photos.append(PhotoInput("blank.jpg", blank))
+        with TemporaryDirectory() as directory:
+            result = run_sfm(photos, Path(directory), RunConfig(max_image_size=64))
+            self.assertEqual(result["status"], "success", result.get("error"))
+            self.assertEqual(result["passNumber"], 2)
+            root = Path(directory) / result["runId"]
+            first = json.loads((root / "img.json").read_text(encoding="utf8"))
+            second = json.loads((root / result["img"]).read_text(encoding="utf8"))
+            self.assertEqual(first["error"]["code"], "insufficient_connectivity")
+            self.assertEqual(second["config"]["max_image_size"], 2400)
+            self.assertEqual(len(second["components"]), 1)
+            self.assertEqual(
+                [im["sha256"] for im in first["images"]],
+                [im["sha256"] for im in second["images"]],
+            )
+            self.assertTrue((root / result["cloud"]).is_file())
+            self.assertTrue((root / result["sparse"] / "cameras.bin").is_file())
+            self.assertFalse((root / "sparse").exists())
+            self.assertEqual(result["unregistered"][-1]["name"], "blank.jpg")
+
     def test_colmap_uses_verified_pairs_and_exports_one_consistent_model(self):
         source = Path(os.environ["SFM_TEST_IMAGES"])
         photos = [
@@ -48,12 +78,32 @@ class RealSeriesTests(TestCase):
         packet = json.loads((root / "img.json").read_text(encoding="utf-8"))
         ids = {im["id"]: im["image_id"] for im in packet["images"]}
         self.assertEqual(len(packet["pairs"]), len(ids) * (len(ids) - 1) // 2)
+        self.assertEqual(packet["passNumber"], 1)
+        self.assertEqual(packet["runId"], result["runId"])
+        self.assertEqual(packet["excluded"][-1]["code"], "no_features")
         with pycolmap.Database.open(root / packet["database"]) as db:
+            for im in packet["images"]:
+                idx = im["image_id"]
+                count = im["feature_count"]
+                self.assertLessEqual(count, 8192)
+                if count:
+                    desc = db.read_descriptors(idx).data
+                    self.assertEqual(desc.shape, (count, 128))
+                    self.assertEqual(desc.dtype, np.uint8)
+                    xy = db.read_keypoints(idx)
+                    self.assertTrue(np.isfinite(xy).all())
+                    self.assertTrue(
+                        ((xy >= 0) & (xy < (im["width"], im["height"]))).all()
+                    )
+                    self.assertEqual(im["camera_id"], db.read_image(idx).camera_id)
             for pair in packet["pairs"]:
                 i, j = (ids[p] for p in pair["images"])
                 self.assertEqual(db.exists_two_view_geometry(i, j), pair["connected"])
                 if not pair["connected"]:
+                    self.assertEqual(len(pair["confirmed_indices"]), pair["confirmed"])
                     continue
+                self.assertIsNotNone(pair["homography"])
+                self.assertIsNone(pair["confirmed_indices"])
                 geometry = db.read_two_view_geometry(i, j)
                 inliers = geometry.inlier_matches
                 self.assertGreaterEqual(len(inliers), config.min_inliers)

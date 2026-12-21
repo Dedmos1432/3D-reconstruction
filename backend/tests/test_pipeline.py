@@ -50,10 +50,40 @@ class PipelineTests(TestCase):
         self.assertEqual(result["error"]["code"], "insufficient_connectivity")
         self.assertEqual(result["stage"], "matching")
         self.assertEqual(len(result["isolated"]), 3)
+        self.assertEqual(result["passNumber"], 1)
+        self.assertFalse((folder / "pass-2").exists())
         self.assertEqual(len(result["unregistered"]), 3)
         self.assertEqual(result["stats"]["pairs"], 3)
         self.assertEqual((folder / "stage.txt").read_text(), "matching")
         self.assertFalse((folder / "cloud.ply").exists())
+
+    def test_retry_boundary_and_stream_replay_from_originals(self):
+        for side, expected in ((1600, 1), (1601, 2)):
+            stream = BytesIO()
+            Image.new("RGB", (side, 480), "black").save(stream, "JPEG")
+            stream.seek(0)
+            result = run_sfm(
+                [jpeg(20), jpeg(50), PhotoInput("wide.jpg", stream)], self.root
+            )
+            self.assertEqual(result["passNumber"], expected)
+            self.assertEqual(result["error"]["code"], "insufficient_connectivity")
+            directory = self.root / result["runId"]
+            self.assertEqual((directory / "pass-2").exists(), expected == 2)
+            if expected == 2:
+                packet = json.loads(
+                    (directory / result["img"]).read_text(encoding="utf8")
+                )
+                self.assertEqual(packet["runId"], result["runId"])
+                self.assertEqual(packet["images"][-1]["width"], 1601)
+                self.assertEqual(packet["images"][0]["width"], 640)
+                self.assertEqual(
+                    (directory / "pass-2/originals/p000003.jpg").read_bytes(),
+                    stream.getvalue(),
+                )
+                self.assertEqual(
+                    json.loads((directory / "result.json").read_text(encoding="utf8")),
+                    result,
+                )
 
     def test_cli_returns_readable_json_on_failure(self):
         process = subprocess.run(

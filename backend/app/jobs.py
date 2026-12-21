@@ -33,6 +33,40 @@ def interrupted():
     }
 
 
+def connectivity_error(result, keys):
+    """Номера в тексте соответствуют порядку миниатюр в составе запуска."""
+    groups = result["components"]
+    isolated = result["isolated"]
+    numbers = {key: str(i) for i, key in enumerate(keys, 1)}
+    lines = ["Снимки не образуют одну связанную серию."]
+    if result["passNumber"] == 2:
+        lines.append("Повторная проверка при повышенном разрешении не помогла.")
+    for index, group in enumerate(groups, 1):
+        lines.append(
+            f"Группа {index} — кадры " + ", ".join(numbers[i] for i in group) + "."
+        )
+    if isolated:
+        lines.append("Без связей — " + ", ".join(numbers[i] for i in isolated) + ".")
+    details = result["error"]["details"]
+    return {
+        **result["error"],
+        "message": "\n".join(lines),
+        "details": {
+            "passNumber": result["passNumber"],
+            "components": [[keys[i] for i in group] for group in groups],
+            "isolated": [keys[i] for i in isolated],
+            "excluded": [
+                {
+                    "photoId": keys[item["id"]],
+                    "reason": item["reason"],
+                    "code": item["code"],
+                }
+                for item in details.get("excluded", [])
+            ],
+        },
+    }
+
+
 def finish(store: RunStore, run: str, result: dict):
     state = store.status(run)
     if state["status"] in ("READY", "ERROR"):
@@ -44,6 +78,13 @@ def finish(store: RunStore, run: str, result: dict):
     reasons = {keys[p["photo_id"]]: p["reason"] for p in result.get("unregistered", [])}
     if result["status"] == "error":
         error = result["error"]
+        if error["code"] == "insufficient_connectivity":
+            error = connectivity_error(result, keys)
+        elif error.get("details", {}).get("photo_id") in keys:
+            details = dict(error["details"])
+            local = details.pop("photo_id")
+            details.update(photoId=keys[local], passNumber=state["passNumber"])
+            error = {**error, "details": details}
         unused = {
             k: reasons.get(k, error["message"]) for k in keys.values() if k not in used
         }
@@ -74,13 +115,22 @@ def finish(store: RunStore, run: str, result: dict):
 
 def execute_job(store, run):
     try:
-        folder = store.folder(run)
+        folder = store.folder(run, store.status(run)["passNumber"])
         folder.mkdir(parents=True)
         photos, config = store.inputs(run)
         result = process_run(folder, photos, config, full=True, managed=True)
         finish(store, run, result)
     except JobError as exc:
         store.fail(run, exc.error)
+    except OSError:
+        store.fail(
+            run,
+            {
+                "code": "storage_error",
+                "message": "Сервер не смог прочитать или записать файлы запуска.",
+                "action": "Проверьте доступ к файлам и свободное место.",
+            },
+        )
     except Exception:
         logger.exception("Не удалось завершить запуск %s", run)
         store.fail(
@@ -123,9 +173,8 @@ class JobQueue:
         # зарегистрировать после перезапуска, если файл всё ещё совпадает.
         for run in self.store.processing():
             try:
-                finish(
-                    self.store, run, read_json(self.store.folder(run) / "result.json")
-                )
+                folder = self.store.folder(run, self.store.status(run)["passNumber"])
+                finish(self.store, run, read_json(folder / "result.json"))
             except (OSError, ValueError, TypeError, KeyError, JobError):
                 self.store.fail(run, interrupted())
         self._recover_legacy()

@@ -11,21 +11,31 @@ class RunConfig(BaseModel):
         frozen=True, extra="forbid", allow_inf_nan=False, strict=True
     )
 
-    ratio: float = Field(0.8, gt=0, lt=1)
-    min_inliers: int = Field(15, ge=8)
-    geometry_error_px: float = Field(2.0, gt=0)
+    ratio: float = Field(0.8, gt=0, le=0.8)
+    min_inliers: int = Field(15, ge=15)
+    geometry_error_px: float = Field(2.0, gt=0, le=2)
     min_angle_deg: float = Field(1.0, gt=0, le=90)
     reprojection_error_px: float = Field(4.0, gt=0)
     use_two_view_tracks: bool = True
     max_image_size: int = Field(1600, ge=64, le=8192)
-    max_features: int = Field(4096, ge=8, le=30000)
+    max_features: int = Field(8192, ge=8, le=8192)
     retry_image_size: Literal[2400] = 2400
+
+    def first_pass(self):
+        # Для диагностических запусков можно выбрать меньший размер.
+        return self.model_copy(
+            update={"max_image_size": min(1600, self.max_image_size)}
+        )
+
+    def second_pass(self):
+        return self.model_copy(update={"max_image_size": self.retry_image_size})
 
 
 @dataclass(frozen=True)
 class PhotoInput:
     name: str
     source: Path | BinaryIO
+    photo_id: str | None = None
 
 
 @dataclass(frozen=True)

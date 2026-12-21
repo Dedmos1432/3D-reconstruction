@@ -6,5 +6,6 @@
   "reprojection_error_px": 4.0,
   "use_two_view_tracks": true,
   "max_image_size": 1600,
-  "max_features": 4096
+  "max_features": 8192,
+  "retry_image_size": 2400
 }

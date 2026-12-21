@@ -26,8 +26,7 @@ def encode(data):
 
 
 def parameters(config: RunConfig):
-    first = config.model_dump()
-    return encode([first, {**first, "max_image_size": config.retry_image_size}])
+    return encode([config.first_pass().model_dump(), config.second_pass().model_dump()])
 
 
 def check_selection(ids):
@@ -66,13 +65,13 @@ class RunStore:
             self.root.mkdir(exist_ok=True)
             with closing(sqlite3.connect(self.projects.path, timeout=15)) as db:
                 version = db.execute("PRAGMA user_version").fetchone()[0]
-                if version > 1:
+                if version > 2:
                     raise RuntimeError(
                         "База проектов создана более новой версией сервера."
                     )
-                if not version:
+                for script in ("runs.sql", "runs_v2.sql")[version:]:
                     db.executescript(
-                        Path(__file__).with_name("runs.sql").read_text(encoding="utf8")
+                        Path(__file__).with_name(script).read_text(encoding="utf8")
                     )
 
     def folder(self, run: str, pass_no: int = 1):
@@ -101,13 +100,19 @@ class RunStore:
             old = db.execute("SELECT * FROM runs WHERE client_id=?", (run,)).fetchone()
             if old:
                 frames = _frames(db, old["id"])
+                # В 0.6 запрос без max_features фиксировал 4096. Не подменяем
+                # его сохранённые параметры новым значением по умолчанию.
+                same_config = old["parameters"] == params
+                if not same_config and "max_features" not in config.model_fields_set:
+                    previous = config.model_copy(update={"max_features": 4096})
+                    same_config = old["parameters"] == parameters(previous)
                 # Повтор проверяем относительно S(r), даже если A(p) уже изменён.
                 if (
                     not db.execute(
                         "SELECT 1 FROM projects WHERE id=? AND client_id=?",
                         (old["project_id"], project),
                     ).fetchone()
-                    or old["parameters"] != params
+                    or not same_config
                     or set(ids) != {p["client_id"] for p in frames}
                     or expected is not None
                     and expected != {p["client_id"]: p["sha256"] for p in frames}
@@ -212,18 +217,52 @@ class RunStore:
             frames = _frames(db, row["id"])
             config = RunConfig(**json.loads(row["parameters"])[row["pass_no"] - 1])
         photos = []
-        for p in frames:
+        for index, p in enumerate(frames, 1):
             path = self.projects.root / p["original"]
-            with path.open("rb") as stream:
-                if hashlib.file_digest(stream, "sha256").hexdigest() != p["sha256"]:
-                    raise JobError(
-                        409,
-                        "damaged_photo",
-                        "Изменился исходный JPEG.",
-                        "Восстановите снимок.",
-                    )
-            photos.append(PhotoInput(p["client_id"] + ".jpg", path))
+            try:
+                with path.open("rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            except OSError as exc:
+                raise JobError(
+                    409,
+                    "missing_photo",
+                    f"Не удалось прочитать оригинал кадра № {index}.",
+                    "Проверьте доступ к файлу и восстановите снимок.",
+                    photoId=p["client_id"],
+                    passNumber=row["pass_no"],
+                ) from exc
+            if digest != p["sha256"]:
+                raise JobError(
+                    409,
+                    "damaged_photo",
+                    f"Изменился оригинал кадра № {index}.",
+                    "Восстановите исходный снимок.",
+                    photoId=p["client_id"],
+                    passNumber=row["pass_no"],
+                )
+            photos.append(PhotoInput(p["client_id"] + ".jpg", path, p["client_id"]))
         return photos, config
+
+    def begin_second_pass(self, run):
+        with self.projects.transaction() as db:
+            row = _run(db, run)
+            first = self.folder(run, 1) / "img.json"
+            if (
+                row["status"] != "PROCESSING"
+                or row["stage"] != "MATCHING"
+                or row["pass_no"] != 1
+                or row["img_key"] != first.relative_to(self.work).as_posix()
+                or not first.is_file()
+                or not any(
+                    max(p["width"], p["height"]) > 1600 for p in _frames(db, row["id"])
+                )
+            ):
+                raise conflict()
+            db.execute(
+                """UPDATE runs SET pass_no=2,stage='PREPARATION',first_img_key=img_key,
+                   img_key=NULL WHERE id=?""",
+                (row["id"],),
+            )
 
     def checkpoint(self, run, pass_no, stage, artifact=None):
         folder = self.folder(run, pass_no)
@@ -374,7 +413,7 @@ class RunStore:
                 )
             runs = db.execute(
                 """SELECT r.client_id AS runId,r.id AS runNumber,r.created_at AS createdAt,
-                   r.status,r.stage AS currentStage,m.id AS modelId FROM runs r
+                   r.status,r.stage AS currentStage,r.pass_no AS passNumber,m.id AS modelId FROM runs r
                    LEFT JOIN models m ON m.run_id=r.id WHERE r.project_id=?
                    ORDER BY r.created_at DESC,r.id DESC""",
                 (owner[0],),

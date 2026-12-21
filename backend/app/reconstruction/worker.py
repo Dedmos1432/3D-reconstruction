@@ -19,16 +19,24 @@ from .workspace import Workspace, save_json
 
 def unregistered(packet: dict, result: dict) -> list[dict]:
     unused = []
+    exclusions = {item["id"]: item["reason"] for item in packet.get("excluded", [])}
+    groups = {
+        key: index
+        for index, group in enumerate(packet.get("components", []), 1)
+        for key in group
+    }
     for image in packet["images"]:
         photo_id = image["id"]
         if photo_id in result.get("registered", []):
             continue
-        if photo_id in packet.get("isolated", []):
-            reason = "Нет геометрически подтверждённых связей с другими кадрами."
+        if photo_id in exclusions:
+            reason = exclusions[photo_id]
             code = "isolated"
         elif result["status"] == "error":
             reason = result["error"]["message"]
             code = result["error"]["code"]
+            if code == "insufficient_connectivity" and photo_id in groups:
+                reason = f"Группа {groups[photo_id]}. Нет общей связной серии."
         else:
             code = "pose_not_registered"
             reason = "COLMAP не зарегистрировал положение камеры в общей сцене."
@@ -51,6 +59,7 @@ def compute(root: Path, *, full: bool = False, managed: bool = False) -> None:
         "opencv": cv2.__version__,
         "pycolmap": pycolmap.__version__,
         "input_count": len(packet["images"]),
+        "max_original_side": max(max(im["original_size"]) for im in packet["images"]),
     }
     stage = "matching"
     sparse = None
@@ -66,6 +75,15 @@ def compute(root: Path, *, full: bool = False, managed: bool = False) -> None:
         )
         try:
             packet["eligible"] = require_scene(packet["images"], packet["components"])
+        except PipelineError as exc:
+            exc.error["details"].update(
+                isolated=packet["isolated"],
+                passNumber=work.pass_no,
+                excluded=packet["excluded"],
+            )
+            packet["eligible"] = []
+            packet["error"] = exc.error
+            raise
         finally:
             work.publish("img", packet)
         stage = "sfm"
@@ -116,7 +134,10 @@ def compute(root: Path, *, full: bool = False, managed: bool = False) -> None:
     result.update(
         passNumber=work.pass_no,
         stats=stats,
-        images=[{"id": im["id"], "name": im["name"]} for im in packet["images"]],
+        images=[
+            {"id": im["id"], "name": im["name"], "photo_id": im["photo_id"]}
+            for im in packet["images"]
+        ],
         isolated=packet.get("isolated", []),
         components=packet.get("components", []),
         unregistered=unregistered(packet, result),

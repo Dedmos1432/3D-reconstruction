@@ -13,6 +13,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 import httpx
+import numpy as np
 from PIL import Image
 
 from app.errors import JobError
@@ -20,12 +21,26 @@ from app.jobs import JobQueue
 from app.main import app
 from app.projects import ProjectStore
 from app.reconstruction.models import RunConfig
+from app.runs import parameters
 
 
 def jpeg(n):
     raw = BytesIO()
     Image.new("RGB", (480, 480), (n * 30, 60, 40)).save(raw, "JPEG")
     return raw.getvalue()
+
+
+def pair_jpegs(width, seed):
+    # Контрольные текстуры для отрицательного теста, геометрия не подставляется.
+    texture = np.random.default_rng(seed).integers(0, 256, (480, width), dtype=np.uint8)
+    shifted = texture.copy()
+    for band, shift in enumerate((8, 16, 32)):
+        strip = slice(160 * band, 160 * (band + 1))
+        shifted[strip] = np.roll(texture[strip], shift, axis=1)
+    for pixels in (texture, shifted):
+        raw = BytesIO()
+        Image.fromarray(pixels).save(raw, format="JPEG", quality=90)
+        yield raw.getvalue()
 
 
 class SnapshotTests(IsolatedAsyncioTestCase):
@@ -55,6 +70,128 @@ class SnapshotTests(IsolatedAsyncioTestCase):
             self.url, data={"runId": run, "photoIds": list(ids), **fields}
         )
 
+    def test_migration_keeps_queued_series_and_legacy_defaults(self):
+        previous = self.root / "previous"
+        catalog = ProjectStore(previous)
+        catalog.create("p", "Кухня")
+        for i, photo in enumerate("abc"):
+            catalog.add("p", photo, BytesIO(jpeg(i)))
+        first_schema = Path(__file__).resolve().parents[1] / "app/runs.sql"
+        settings = parameters(RunConfig(max_features=4096))
+        with catalog.transaction() as db:
+            db.executescript(first_schema.read_text(encoding="utf-8"))
+            db.execute(
+                """INSERT INTO runs(client_id,project_id,created_at,status,parameters,frame_count)
+                   VALUES ('old',1,1,'QUEUED',?,3)""",
+                (settings,),
+            )
+            db.execute("""INSERT INTO run_photos(run_id,project_id,photo_id,position)
+                          SELECT 1,1,id,id-1 FROM photos""")
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 1)
+        migrated = JobQueue(previous)
+        self.assertEqual(migrated.start_run("p", "old", list("abc"), RunConfig()), 1)
+        self.assertEqual(migrated.store.claim(), "old")
+        photos, cfg = migrated.store.inputs("old")
+        self.assertEqual(cfg.max_features, 4096)
+        self.assertEqual(
+            [p.source.read_bytes() for p in photos], [jpeg(i) for i in range(3)]
+        )
+        with self.assertRaises(JobError):
+            migrated.start_run("p", "old", list("abc"), RunConfig(max_features=8192))
+        with catalog.transaction(write=False) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
+
+    async def test_damaged_original_reports_frame_without_retry(self):
+        self.assertEqual((await self.start()).status_code, 202)
+        with self.projects.transaction(write=False) as db:
+            key = db.execute(
+                "SELECT original FROM photos WHERE client_id='b'"
+            ).fetchone()[0]
+        # Изменяется только оригинал временного тестового проекта.
+        (self.projects.root / key).write_bytes(jpeg(7))
+        self.queue.start()
+        try:
+            await asyncio.to_thread(self.queue.wait_idle, 60)
+        finally:
+            await asyncio.to_thread(self.queue.close)
+        state = self.store.status("r1")
+        self.assertEqual(state["currentStage"], "PREPARATION")
+        self.assertEqual(state["error"]["code"], "damaged_photo")
+        self.assertEqual(state["error"]["details"], {"photoId": "b", "passNumber": 1})
+        self.assertFalse(self.store.folder("r1", 2).exists())
+        self.assertIsNone(state["modelUrl"])
+
+    async def test_two_groups_one_retry_isolated_frame_and_persisted_keys(self):
+        self.projects.create("series", "Разные группы")
+        originals = [*pair_jpegs(2401, 33), *pair_jpegs(640, 77), jpeg(1)]
+        ids = list("abcde")
+        for key, raw in zip(ids, originals, strict=True):
+            self.projects.add("series", key, BytesIO(raw))
+        self.url = "/api/projects/series/runs"
+        receipt = await self.start(ids=ids)
+        self.assertEqual(receipt.status_code, 202)
+        self.projects.include("series", "b", False)
+        self.queue.start()
+        try:
+            await asyncio.to_thread(self.queue.wait_idle, 100)
+        finally:
+            await asyncio.to_thread(self.queue.close)
+        status = (
+            await self.client.get("/api/reconstructions/r1?projectId=series")
+        ).json()
+        self.assertEqual(status["status"], "ERROR")
+        self.assertEqual(status["currentStage"], "MATCHING")
+        self.assertEqual(status["passNumber"], 2, status)
+        self.assertEqual(status["runNumber"], receipt.json()["runNumber"])
+        self.assertEqual(status["photoIds"], ids)
+        self.assertEqual(len(status["unusedPhotos"]), 5)
+        self.assertEqual((await self.start(ids=ids)).json(), receipt.json())
+        error = status["error"]
+        self.assertEqual(error["code"], "insufficient_connectivity")
+        self.assertEqual(error["details"]["components"], [["a", "b"], ["c", "d"]])
+        self.assertEqual(error["details"]["isolated"], ["e"])
+        self.assertEqual(error["details"]["excluded"][0]["code"], "no_features")
+        self.assertIn("Группа 2 — кадры 3, 4", error["message"])
+        self.assertIn("Без связей — 5", error["message"])
+        self.assertIn("переход", error["action"])
+        self.assertEqual(
+            (
+                await self.client.get("/api/reconstructions/r1/model?projectId=series")
+            ).status_code,
+            409,
+        )
+        with self.projects.transaction(write=False) as db:
+            row = db.execute("SELECT * FROM runs").fetchone()
+            self.assertIsNone(row["geo_key"])
+        for number, key in enumerate(("first_img_key", "img_key"), 1):
+            folder = self.store.folder("r1", number)
+            self.assertEqual(self.root / row[key], folder / "img.json")
+            packet = json.loads((folder / "img.json").read_text(encoding="utf8"))
+            self.assertEqual(packet["runId"], "r1")
+            self.assertEqual(packet["passNumber"], number)
+            self.assertEqual(packet["eligible"], [])
+            self.assertEqual(len(packet["pairs"]), 10)
+            self.assertEqual(sum(p["connected"] for p in packet["pairs"]), 2)
+            self.assertEqual(packet["images"][0]["width"], (1600, 2400)[number - 1])
+            self.assertGreater(packet["images"][0]["feature_count"], 15)
+            self.assertEqual(packet["images"][-1]["scale_x"], 1)
+            for i, im in enumerate(packet["images"]):
+                self.assertEqual(im["photo_id"], ids[i])
+                self.assertEqual((folder / im["original"]).read_bytes(), originals[i])
+            self.assertEqual((folder / "stage.txt").read_text(), "matching")
+            self.assertFalse((folder / "sparse").exists())
+            self.assertFalse((folder / "model.glb").exists())
+        self.assertFalse(self.store.folder("r1", 3).exists())
+        self.assertFalse(
+            os.path.samefile(
+                *(self.store.folder("r1", p) / "database.db" for p in (1, 2))
+            )
+        )
+        with self.assertRaises(JobError):
+            self.store.begin_second_pass("r1")
+        self.assertEqual(JobQueue(self.root).store.status("r1"), status)
+
     async def test_editing_snapshot_and_disconnect(self):
         hashes = [hashlib.sha256(jpeg(i)).hexdigest() for i in range(3)]
         self.assertEqual((await self.start(photoHashes=hashes)).status_code, 202)
@@ -69,7 +206,7 @@ class SnapshotTests(IsolatedAsyncioTestCase):
         self.assertFalse((self.store.root / "r1").exists())
         with self.projects.transaction(write=False) as db:
             self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 1)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
             for row in db.execute("SELECT parameters FROM runs"):
                 self.assertEqual(
                     [p["max_image_size"] for p in json.loads(row[0])], [1600, 2400]

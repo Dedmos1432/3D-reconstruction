@@ -2,10 +2,12 @@ import re
 
 
 class JobError(Exception):
-    def __init__(self, status: int, code: str, message: str, action: str):
+    def __init__(self, status: int, code: str, message: str, action: str, **details):
         super().__init__(message)
         self.status = status
         self.error = {"code": code, "message": message, "action": action}
+        if details:
+            self.error["details"] = details
 
 
 def check_id(value: str):

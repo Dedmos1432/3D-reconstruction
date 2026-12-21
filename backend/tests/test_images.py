@@ -3,13 +3,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
+import cv2
 import numpy as np
 from PIL import Image
 from pydantic import ValidationError
 
-from app.reconstruction.feature_extraction import extract
+from app.reconstruction.feature_extraction import extract, select_features
 from app.reconstruction.geometry_verification import (
     components,
+    homography,
     require_scene,
     symmetric_errors,
     verify,
@@ -39,6 +41,8 @@ class ImageTests(TestCase):
             self.assertEqual((root / row["original"]).read_bytes(), data)
             self.assertEqual(row["original_size"], [1600, 800])
             self.assertEqual(row["orientation"], 6)
+            self.assertEqual(row["oriented_size"], [800, 1600])
+            self.assertEqual((row["scale_x"], row["scale_y"]), (0.5, 0.5))
             self.assertEqual(row["initial_focal_px"], 800)
             with Image.open(root / row["working"]) as working:
                 self.assertEqual(working.size, (400, 800))
@@ -60,6 +64,63 @@ class ImageTests(TestCase):
             self.assertGreater(len(features.xy), 15)
             self.assertTrue(np.all((features.xy >= 0) & (features.xy < 320)))
             self.assertEqual(features.descriptors.shape, (len(features.xy), 128))
+
+    def test_flipped_odd_size_keeps_both_exact_scales(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name in ("originals", "images", "thumbnails"):
+                (root / name).mkdir()
+            stream = BytesIO()
+            image = Image.new("RGB", (1999, 693), "red")
+            image.paste("blue", box=(0, 0, 500, 693))
+            exif = Image.Exif()
+            exif[274] = 2
+            image.save(stream, format="JPEG", exif=exif)
+            stream.seek(0)
+            row = prepare(PhotoInput("flip.jpg", stream), "p1", root, RunConfig())
+            self.assertEqual(row["scale_x"], 1600 / 1999)
+            self.assertEqual(row["scale_y"], row["height"] / 693)
+            self.assertNotEqual(row["scale_x"], row["scale_y"])
+            for key in ("working", "thumbnail"):
+                with Image.open(root / row[key]) as pixels:
+                    self.assertGreater(pixels.getpixel((pixels.width - 10, 10))[2], 220)
+
+    def test_selection_orders_response_limits_ties_and_checks_rows(self):
+        limit = RunConfig().max_features
+        self.assertEqual(limit, 8192)
+        points = [cv2.KeyPoint(0, 0, 1, response=1)] * limit + [
+            cv2.KeyPoint(1, 1, 1, response=2)
+        ]
+        data = np.zeros((limit + 1, 128), np.float32)
+        data[-1, 0] = 255
+        result = select_features(points, data, (20, 20), limit, "a")
+        self.assertEqual(result.descriptors.nbytes, 1024 * 1024)
+        self.assertEqual(result.descriptors.dtype, np.uint8)
+        self.assertEqual(result.xy[:2].tolist(), [[1.5, 1.5], [0.5, 0.5]])
+        self.assertEqual(result.descriptors[0, 0], 255)
+        for x, rows in (
+            (19.5, data[:1]),
+            (float("nan"), data[:1]),
+            (0, data[:1, :127]),
+            (0, data[:2]),
+            (0, None),
+            (0, data[:1] + 0.5),
+            (0, data[:1] + 256),
+        ):
+            with self.assertRaises(PipelineError) as raised:
+                select_features([cv2.KeyPoint(x, 1, 1)], rows, (20, 20), limit, "a")
+            self.assertEqual(raised.exception.error["code"], "invalid_features")
+
+    def test_plane_is_diagnosed_independently_from_epipolar_geometry(self):
+        a = np.array([[x * 32, y * 16] for x in range(5) for y in range(4)], np.float32)
+        matches = np.array([[i, i] for i in range(len(a))], np.uint32)
+        b = a + (16, 8)
+        plane = homography(a, b, matches, 2)
+        self.assertEqual(plane["inliers"], len(a))
+        np.testing.assert_allclose(
+            plane["matrix"], [[1, 0, 16], [0, 1, 8], [0, 0, 1]], atol=1e-5
+        )
+        self.assertIsNone(homography(a, b, matches[:3], 2))
 
     def test_ratio_is_strict_requires_two_neighbors_and_positive_second(self):
         first = np.zeros((1, 1), np.float32)

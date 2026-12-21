@@ -1,11 +1,10 @@
 from itertools import combinations
 from pathlib import Path
 
-import numpy as np
 import pycolmap as colmap
 
 from .feature_extraction import extract
-from .geometry_verification import components, verify
+from .geometry_verification import components, homography, verify
 from .matching import match
 from .models import Features, PipelineError, RunConfig
 
@@ -19,6 +18,7 @@ def _save_features(db, image: dict, features: Features):
             "COLMAP не прочитал рабочее изображение.",
             "Повторите обработку с исправным JPEG.",
             photo=image["name"],
+            photo_id=image["id"],
         )
     camera = db.read_camera(row.camera_id)
     camera.focal_length = image["initial_focal_px"]
@@ -31,11 +31,10 @@ def _save_features(db, image: dict, features: Features):
         feature_count=len(features.xy),
     )
     db.write_keypoints(row.image_id, features.xy)
-    # OpenCV SIFT возвращает целые значения 0..255 в массиве float32.
     db.write_descriptors(
         row.image_id,
         colmap.FeatureDescriptors(
-            colmap.FeatureExtractorType.SIFT, features.descriptors.astype(np.uint8)
+            colmap.FeatureExtractorType.SIFT, features.descriptors
         ),
     )
 
@@ -55,7 +54,11 @@ def build_graph(root: Path, packet: dict, config: RunConfig) -> None:
     edges = []
     with colmap.Database.open(database) as db:
         for image in images:
-            current = extract(root / image["working"], config)
+            try:
+                current = extract(root / image["working"], config)
+            except PipelineError as exc:
+                exc.error["details"]["photo_id"] = image["id"]
+                raise
             _save_features(db, image, current)
             features[image["id"]] = current
 
@@ -64,6 +67,7 @@ def build_graph(root: Path, packet: dict, config: RunConfig) -> None:
             a, b = features[i], features[j]
             candidates = match(a.descriptors, b.descriptors, config.ratio)
             f, confirmed = verify(a.xy, b.xy, candidates, config)
+            plane = homography(a.xy, b.xy, candidates, config.geometry_error_px)
             connected = len(confirmed) >= config.min_inliers
             packet["pairs"].append(
                 {
@@ -71,6 +75,10 @@ def build_graph(root: Path, packet: dict, config: RunConfig) -> None:
                     "preliminary": len(candidates),
                     "confirmed": len(confirmed),
                     "connected": connected,
+                    "homography": plane,
+                    # Рёбра читаются из two_view_geometries по двум image_id.
+                    # Слабые пары сохраняются отдельно и не попадут в mapper.
+                    "confirmed_indices": None if connected else confirmed.tolist(),
                     "model": "F" if f is not None else None,
                     "matrix": f.tolist() if f is not None else None,
                 }
@@ -88,4 +96,18 @@ def build_graph(root: Path, packet: dict, config: RunConfig) -> None:
                 db.write_two_view_geometry(*ids, geometry)
 
     isolated, groups = components(features, edges)
-    packet.update(isolated=isolated, components=groups)
+    excluded = []
+    for image in images:
+        if image["id"] in isolated:
+            empty = not image["feature_count"]
+            excluded.append(
+                {
+                    "id": image["id"],
+                    "photo_id": image["photo_id"],
+                    "code": "no_features" if empty else "isolated",
+                    "reason": "На снимке не найдено точек SIFT."
+                    if empty
+                    else "Нет геометрически подтверждённых связей с другими кадрами.",
+                }
+            )
+    packet.update(isolated=isolated, components=groups, excluded=excluded)

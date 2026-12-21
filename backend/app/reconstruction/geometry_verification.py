@@ -38,6 +38,23 @@ def verify(a: np.ndarray, b: np.ndarray, matches: np.ndarray, config: RunConfig)
     return f, matches[errors <= config.geometry_error_px]
 
 
+def homography(a, b, matches, threshold):
+    """Диагностика плоской сцены. H не создаёт ребро и не доказывает параллакс."""
+    if len(matches) < 4:
+        return None
+    matrix, mask = cv2.findHomography(
+        a[matches[:, 0]],
+        b[matches[:, 1]],
+        cv2.RANSAC,
+        threshold,
+        maxIters=10000,
+        confidence=0.999,
+    )
+    if matrix is None or mask is None or not np.isfinite(matrix).all():
+        return None
+    return {"matrix": matrix.tolist(), "inliers": int(np.count_nonzero(mask))}
+
+
 def components(vertices: Iterable, edges: Iterable) -> tuple[list, list]:
     graph = {v: set() for v in vertices}
     for a, b in edges:
@@ -77,7 +94,7 @@ def require_scene(images: list[dict], groups: list[list[str]]) -> list[str]:
     raise PipelineError(
         "insufficient_connectivity",
         message,
-        "Добавьте промежуточные ракурсы с общими деталями.",
+        "Доснимите переход между ракурсами с перекрытием и общими деталями.",
         components=groups,
         filenames=parts,
     )
