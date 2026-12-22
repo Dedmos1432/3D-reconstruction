@@ -118,7 +118,10 @@
     <string name="sfm">Восстановление положения камер</string>
     <string name="mvs">Восстановление плотного облака</string>
     <string name="texturing">Текстурирование поверхности</string>
-    <string name="model_stage">Формирование модели</string>
+    <string name="model_stage">Построение сетки</string>
+    <string name="mesh_verification">Сверка сетки со снимками</string>
+    <string name="model_over_limit">Размер GLB — %1$d байт. Допустимо до %2$d байт (64 МиБ). Уменьшите набор снимков и повторите построение.</string>
+    <string name="atlas_over_limit">Размер текстуры — %1$d × %2$d. Допустимо до %3$d × %3$d пикселей. Уменьшите набор снимков и повторите построение.</string>
     <string name="saving">Сохранение модели</string>
     <plurals name="photo_count">
         <item quantity="one">%d фотография</item>

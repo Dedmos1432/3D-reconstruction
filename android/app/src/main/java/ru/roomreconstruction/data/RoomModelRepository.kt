@@ -49,7 +49,7 @@ internal class RoomModelRepository @Inject constructor(
 
     override suspend fun open(project: String, run: String) = withContext(Dispatchers.IO) {
         val (file, checksum) = registered(project, run)
-        GlbVerifier.verify(file, checksum)
+        GlbVerifier.verify(file, checksum, incoming = false)
     }
 
     override suspend fun export(project: String, run: String, checksum: String, destination: String) {
@@ -59,7 +59,7 @@ internal class RoomModelRepository @Inject constructor(
             val (file, stored) = registered(project, run)
             check(stored == null || stored == checksum)
             // Источник мог измениться, пока был открыт системный диалог.
-            GlbVerifier.verify(file, checksum)
+            GlbVerifier.verify(file, checksum, incoming = false)
             val resolver = context.contentResolver
             file.inputStream().use { input ->
                 checkNotNull(resolver.openOutputStream(uri, "wt")).use { output -> input.copyTo(output) }

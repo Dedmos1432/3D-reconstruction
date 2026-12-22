@@ -20,6 +20,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import ru.roomreconstruction.R
+import ru.roomreconstruction.data.local.AtlasTooLarge
+import ru.roomreconstruction.data.local.GlbVerifier
+import ru.roomreconstruction.data.local.ModelTooLarge
 import ru.roomreconstruction.data.remote.ReconstructionApi
 import ru.roomreconstruction.data.remote.RemoteFailure
 import ru.roomreconstruction.data.remote.RunRequestDto
@@ -139,6 +142,7 @@ internal class ReconstructionCoordinator @Inject constructor(
                         model.checked().use { body ->
                             check(model.headers()["X-Run-Id"] == run)
                             check(body.contentType()?.subtype == "gltf-binary")
+                            GlbVerifier.checkSize(body.contentLength())
                             store.save(project, run, body.byteStream(), checkNotNull(status.checksum), report)
                         }
                         return
@@ -146,6 +150,16 @@ internal class ReconstructionCoordinator @Inject constructor(
                 }
             } catch (error: CancellationException) {
                 throw error
+            } catch (error: ModelTooLarge) {
+                val message = context.getString(R.string.model_over_limit, error.bytes, GlbVerifier.MAX_BYTES)
+                store.fail(project, run, message, report)
+                return
+            } catch (error: AtlasTooLarge) {
+                val message = context.getString(
+                    R.string.atlas_over_limit, error.width, error.height, GlbVerifier.MAX_SIDE,
+                )
+                store.fail(project, run, message, report)
+                return
             } catch (error: RemoteFailure) {
                 store.fail(project, run, error.explanation, report)
                 return

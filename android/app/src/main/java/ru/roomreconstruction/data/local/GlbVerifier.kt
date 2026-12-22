@@ -10,9 +10,26 @@ import org.json.JSONObject
 import ru.roomreconstruction.domain.ModelScene
 import ru.roomreconstruction.domain.TexturedPart
 
+internal class ModelTooLarge(val bytes: Long) : Exception()
+internal class AtlasTooLarge(val width: Int, val height: Int) : Exception()
+
 /** Подмножество glTF, записываемое M6. Читаем именно файл D2, а не ответ HTTP. */
 internal object GlbVerifier {
-    fun verify(file: File, sha256: String?): ModelScene {
+    const val MAX_BYTES = 64L * 1024 * 1024
+    const val MAX_SIDE = 4096
+
+    fun checkSize(bytes: Long) {
+        if (bytes > MAX_BYTES) throw ModelTooLarge(bytes)
+    }
+
+    fun checkAtlas(width: Int, height: Int) {
+        require(width > 0 && height > 0)
+        if (maxOf(width, height) > MAX_SIDE) throw AtlasTooLarge(width, height)
+    }
+
+    fun verify(file: File, sha256: String?, incoming: Boolean): ModelScene {
+        // Новые пределы действуют при загрузке. Модели из прежней истории остаются доступны.
+        if (incoming) checkSize(file.length())
         val digest = MessageDigest.getInstance("SHA-256")
         file.forEachBlock { bytes, size -> digest.update(bytes, 0, size) }
         val actual = digest.digest().toHexString()
@@ -29,11 +46,11 @@ internal object GlbVerifier {
             val doc = JSONObject(json.toString(Charsets.UTF_8))
             val binSize = bytes.int
             require(bytes.int == 0x004E4942 && binSize == bytes.remaining() && binSize % 4 == 0)
-            validate(doc, bytes.slice().order(ByteOrder.LITTLE_ENDIAN), actual)
+            validate(doc, bytes.slice().order(ByteOrder.LITTLE_ENDIAN), actual, incoming)
         }
     }
 
-    private fun validate(doc: JSONObject, bin: ByteBuffer, digest: String): ModelScene {
+    private fun validate(doc: JSONObject, bin: ByteBuffer, digest: String, incoming: Boolean): ModelScene {
         require(doc.getJSONObject("asset").getString("version") == "2.0")
         require(!doc.has("extensionsRequired"))
         val buffers = doc.getJSONArray("buffers")
@@ -57,6 +74,10 @@ internal object GlbVerifier {
         val atlases = mutableListOf<ByteArray>()
         val images = doc.getJSONArray("images")
         require(images.length() > 0)
+        if (incoming) {
+            require(images.length() == 1 && doc.getJSONArray("textures").length() == 1)
+            require(!doc.has("extensionsUsed"))
+        }
         for (i in 0 until images.length()) {
             val image = images.getJSONObject(i)
             require(!image.has("uri"))
@@ -67,6 +88,7 @@ internal object GlbVerifier {
             val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(content, 0, content.size, options)
             require(options.outWidth > 0 && options.outHeight > 0)
+            if (incoming) checkAtlas(options.outWidth, options.outHeight)
             require(options.outMimeType in listOf("image/jpeg", "image/png"))
             require(options.outMimeType == image.getString("mimeType"))
             options.inJustDecodeBounds = false
@@ -131,7 +153,10 @@ internal object GlbVerifier {
                 val count = positions.limit() / 3
                 require(count >= 3 && uv.limit() == count * 2)
                 while (positions.hasRemaining()) require(positions.get().isFinite())
-                while (uv.hasRemaining()) require(uv.get().isFinite())
+                while (uv.hasRemaining()) {
+                    val value = uv.get()
+                    require(value.isFinite() && (!incoming || value in 0f..1f))
+                }
                 // Экспортёр M6 использует UNSIGNED_INT для всех индексов.
                 val indices = accessor(part.getInt("indices"), "SCALAR", 5125, 4).asIntBuffer()
                 require(indices.remaining() % 3 == 0)
@@ -141,6 +166,13 @@ internal object GlbVerifier {
                     val c = indices.get()
                     require(a in 0 until count && b in 0 until count && c in 0 until count)
                     require(a != b && a != c && b != c)
+                    if (incoming) {
+                        val du = uv[2 * b].toDouble() - uv[2 * a]
+                        val dv = uv[2 * b + 1].toDouble() - uv[2 * a + 1]
+                        val su = uv[2 * c].toDouble() - uv[2 * a]
+                        val sv = uv[2 * c + 1].toDouble() - uv[2 * a + 1]
+                        require(du * sv != dv * su)
+                    }
                     val x = positions[3 * b].toDouble() - positions[3 * a]
                     val y = positions[3 * b + 1].toDouble() - positions[3 * a + 1]
                     val z = positions[3 * b + 2].toDouble() - positions[3 * a + 2]

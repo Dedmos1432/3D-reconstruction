@@ -4,6 +4,7 @@ import java.io.File
 import java.io.InputStream
 import java.util.UUID
 import javax.inject.Inject
+import kotlinx.coroutines.CancellationException
 import ru.roomreconstruction.data.local.GlbVerifier
 import ru.roomreconstruction.data.local.ProjectDatabase
 import ru.roomreconstruction.data.local.ProjectFiles
@@ -71,21 +72,42 @@ internal class RunStore @Inject constructor(
         try {
             // Не держим блокировку проекта во время сети и проверки.
             temp.outputStream().use { output ->
-                stream.copyTo(output)
+                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                var total = 0L
+                while (true) {
+                    val count = stream.read(buffer)
+                    if (count < 0) break
+                    total += count
+                    GlbVerifier.checkSize(total)
+                    output.write(buffer, 0, count)
+                }
                 output.fd.sync()
             }
-            GlbVerifier.verify(temp, checksum)
+            GlbVerifier.verify(temp, checksum, incoming = true)
             projects.withProjectWrite {
                 if (active(project, run) == null) return@withProjectWrite
                 val target = files.modelFile(project, run)
                 check(temp.renameTo(target))
-                var registered = false
-                try {
-                    registered = dao.finish(project, run, report, null, "models/$run.glb", checksum)
-                    check(registered)
-                } finally {
-                    if (!registered) target.delete()
+                // Если подтверждение потеряно, сначала проверяем результат транзакции.
+                // При недоступной БД не удаляем файл с неизвестным статусом.
+                repeat(2) { attempt ->
+                    try {
+                        if (dao.finish(project, run, report, null, "models/$run.glb", checksum)) {
+                            return@withProjectWrite
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        if (dao.model(run) != null) return@withProjectWrite
+                        if (attempt == 1) {
+                            target.delete()
+                            throw error
+                        }
+                    }
+                    if (dao.model(run) != null) return@withProjectWrite
                 }
+                target.delete()
+                error("Не удалось зарегистрировать модель.")
             }
         } finally {
             temp.delete()

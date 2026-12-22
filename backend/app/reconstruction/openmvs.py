@@ -10,6 +10,7 @@ import pycolmap
 from PIL import Image, ImageOps
 
 from .calibration import set_intrinsics, to_working
+from .glb import MAX_ATLAS_SIDE, check_atlas_size
 from .models import PipelineError
 
 TOOLS = ("InterfaceCOLMAP", "DensifyPointCloud", "ReconstructMesh", "TextureMesh")
@@ -82,6 +83,10 @@ def check_atlases(directory: Path) -> None:
             "Для поверхности не удалось получить все текстуры.",
             "Проверьте свободное место и добавьте чёткие ракурсы с общими деталями.",
         )
+    for name in set(atlases):
+        with Image.open(directory / name, formats=["JPEG", "PNG"]) as image:
+            check_atlas_size(*image.size)
+            image.verify()
 
 
 def undistort(root: Path, packet: dict) -> dict[int, str]:
@@ -252,7 +257,7 @@ TEXTURE_ARGS = [
     "--close-holes",
     0,
     "--max-texture-size",
-    4096,
+    MAX_ATLAS_SIDE,
     "--global-seam-leveling",
     0,
     "--local-seam-leveling",

@@ -123,7 +123,11 @@ internal data class RunStatusDto(
             val status = RunStatus.valueOf(json.getString("status"))
             val stage = when (val name = json.optString("currentStage", "")) {
                 "", "null" -> null
-                "MESH_GENERATION" -> RunStage.MODEL
+                "MESH_GENERATION" -> if (json.optString("stageDetail") == "MESH_VERIFICATION") {
+                    RunStage.MESH_VERIFICATION
+                } else {
+                    RunStage.MODEL
+                }
                 else -> RunStage.valueOf(name)
             }
             val report = mutableMapOf<String, String?>()

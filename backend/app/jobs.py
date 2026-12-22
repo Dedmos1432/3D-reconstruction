@@ -1,6 +1,5 @@
 """M3. FastAPI публикует задания в SQLite. Один дочерний процесс выбирает их по порядку."""
 
-import hashlib
 import json
 import logging
 import multiprocessing
@@ -13,6 +12,7 @@ from typing import BinaryIO
 
 from .errors import JobError, check_id, conflict, invalid_set, missing_run
 from .jpeg import copy_original, read_jpeg, same_bytes
+from .reconstruction.glb import validate_glb
 from .reconstruction.models import PipelineError, RunConfig
 from .reconstruction.pipeline import process_run
 from .reconstruction.workspace import save_json
@@ -69,9 +69,15 @@ def connectivity_error(result, keys):
 
 def finish(store: RunStore, run: str, result: dict):
     state = store.status(run)
+    if (
+        result["runId"] != run
+        or state["passNumber"] != result["passNumber"]
+        or result.get("projectId", state["projectId"]) != state["projectId"]
+    ):
+        raise conflict()
     if state["status"] in ("READY", "ERROR"):
-        return
-    if result["runId"] != run or state["passNumber"] != result["passNumber"]:
+        return state["modelId"]
+    if state["status"] != "PROCESSING":
         raise conflict()
     keys = {f"p{i:06d}": key for i, key in enumerate(state["photoIds"], 1)}
     used = {keys[key] for key in result.get("registered", [])}
@@ -97,33 +103,61 @@ def finish(store: RunStore, run: str, result: dict):
             k: reasons.get(k, error["message"]) for k in keys.values() if k not in used
         }
         store.complete(run, used=used, unused=unused, error=error)
-        return
+        store.discard_unregistered(run, state["passNumber"])
+        return None
     if (
         result["status"] != "success"
         or result["model"] != "model.glb"
         or result["stage"] != "validation"
         or len(used) < 3
+        or state["currentStage"] != "SAVING"
+        or not isinstance(result["modelSha256"], str)
+        or len(result["modelSha256"]) != 64
+        or [(im["id"], im["photo_id"]) for im in result["images"]] != list(keys.items())
     ):
         raise ValueError("Нет проверенного результата.")
     path = store.folder(run, state["passNumber"]) / "model.glb"
-    size = path.stat().st_size
-    if size != result["stats"]["glb"]["bytes"]:
-        raise ValueError("Изменился размер GLB.")
-    with path.open("rb") as stream:
-        signature = hashlib.file_digest(stream, "sha256").hexdigest()
-    if signature != result["modelSha256"]:
-        raise ValueError("Файл изменился после проверки.")
-    store.complete(
-        run,
-        used=used,
-        unused=reasons,
-        model={
-            "file": path,
-            "size": size,
-            "sha256": signature,
-            "mesh_check": result["stats"]["mesh_check"],
-        },
-    )
+    if path.resolve() != path:
+        raise conflict()
+    for attempt in range(2):
+        # После потери подтверждения читаем состояние до повтора записи.
+        try:
+            glb = validate_glb(path, expected_sha256=result["modelSha256"])
+            if glb != result["stats"]["glb"]:
+                raise PipelineError(
+                    "invalid_glb",
+                    "Данные GLB и отчёт не совпали.",
+                    "Проверьте файлы запуска и повторите построение.",
+                )
+        except PipelineError as exc:
+            details = exc.error["details"]
+            details.update(passNumber=state["passNumber"], photoIds=sorted(used))
+            store.complete(run, used=used, unused=reasons, error=exc.error)
+            store.discard_unregistered(run, state["passNumber"])
+            return None
+        try:
+            store.complete(
+                run,
+                used=used,
+                unused=reasons,
+                model={
+                    "file": path,
+                    "size": glb["bytes"],
+                    "sha256": result["modelSha256"],
+                    "mesh_check": result["stats"]["mesh_check"],
+                    "project": state["projectId"],
+                },
+            )
+        except (sqlite3.OperationalError, OSError):
+            current = store.status(run, state["projectId"])
+            if current["status"] == "PROCESSING" and not attempt:
+                continue
+            if current["status"] != "READY":
+                raise
+        current = store.status(run, state["projectId"])
+        if current["status"] != "READY" or current["modelId"] is None:
+            raise conflict()
+        return current["modelId"]
 
 
 def execute_job(store, run):
@@ -133,6 +167,9 @@ def execute_job(store, run):
         photos, config = store.inputs(run)
         result = process_run(folder, photos, config, full=True, managed=True)
         finish(store, run, result)
+    except sqlite3.OperationalError:
+        # БД временно недоступна. После восстановления читаем отчёт с диска.
+        raise
     except JobError as exc:
         store.fail(run, exc.error)
     except OSError:
@@ -156,11 +193,23 @@ def execute_job(store, run):
         )
 
 
+def recover_job(store, run):
+    try:
+        folder = store.folder(run, store.status(run)["passNumber"])
+        finish(store, run, read_json(folder / "result.json"))
+    except (OSError, ValueError, TypeError, KeyError, JobError):
+        store.fail(run, interrupted())
+        store.discard_unregistered(run, store.status(run)["passNumber"])
+
+
 def serve(work, stop, signal):
     store = RunStore(work, initialize=False)
     while not stop.is_set():
         signal.clear()
         try:
+            # Единственный worker. Здесь нет ещё выполняющегося расчёта.
+            for pending in store.processing():
+                recover_job(store, pending)
             run = store.claim()
             if run is None:
                 signal.wait(1)
@@ -186,10 +235,9 @@ class JobQueue:
         # зарегистрировать после перезапуска, если файл всё ещё совпадает.
         for run in self.store.processing():
             try:
-                folder = self.store.folder(run, self.store.status(run)["passNumber"])
-                finish(self.store, run, read_json(folder / "result.json"))
-            except (OSError, ValueError, TypeError, KeyError, JobError):
-                self.store.fail(run, interrupted())
+                recover_job(self.store, run)
+            except sqlite3.OperationalError:
+                break  # Повторит единственный worker после восстановления БД.
         self._recover_legacy()
         self.process = self.ctx.Process(
             target=serve,

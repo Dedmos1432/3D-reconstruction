@@ -4,10 +4,12 @@ from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase, skipUnless
+from unittest.mock import patch
 
 import httpx
 import numpy as np
 import pycolmap
+import trimesh
 from PIL import Image, ImageOps
 from plyfile import PlyData
 
@@ -62,6 +64,37 @@ class SfmApiTests(IsolatedAsyncioTestCase):
         model = root / result["model"]
         self.assertEqual(model.read_bytes(), response.content)
         self.assertEqual(validate_glb(model), result["stats"]["glb"])
+        with TemporaryDirectory() as isolated:
+            standalone = Path(isolated) / "model.glb"
+            standalone.write_bytes(response.content)
+            with (
+                patch(
+                    "trimesh.resolvers.FilePathResolver.get", side_effect=AssertionError
+                ) as external,
+                patch("socket.socket.connect", side_effect=AssertionError) as network,
+            ):
+                scene = trimesh.load_scene(
+                    standalone, process=False, allow_remote=False
+                )
+                for part in scene.geometry.values():
+                    image = part.visual.material.baseColorTexture
+                    self.assertIsNotNone(image)
+                    self.assertLessEqual(max(image.size), 4096)
+                    uv = part.visual.uv
+                    self.assertTrue(((0 <= uv) & (uv <= 1)).all())
+                    samples = uv[part.faces].mean(axis=1)
+                    pixels = np.minimum(
+                        np.array(image.size) - 1,
+                        (
+                            samples * [image.width, -image.height] + [0, image.height]
+                        ).astype(int),
+                    )
+                    rgb = np.asarray(image)[pixels[:, 1], pixels[:, 0]]
+                    self.assertGreater(np.unique(rgb, axis=0).shape[0], 1)
+                external.assert_not_called()
+                network.assert_not_called()
+                self.assertEqual(len(scene.geometry), 1)
+        self.assertEqual(result["stats"]["glb"]["textures"], 1)
         self.assertGreater(result["stats"]["dense_points"], 0)
         self.assertGreater(result["stats"]["textured_faces"], 0)
         report = result["stats"]["mesh_check"]

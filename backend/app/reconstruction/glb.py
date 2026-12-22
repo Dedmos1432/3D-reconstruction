@@ -1,5 +1,6 @@
 """Проверка записанного статического GLB в профиле экспортера сервера."""
 
+import hashlib
 import json
 import struct
 from io import BytesIO
@@ -10,6 +11,32 @@ from PIL import Image
 
 from .models import PipelineError
 from .surface import textured_triangles, valid_triangles
+
+MAX_MODEL_BYTES = 64 * 1024 * 1024
+MAX_ATLAS_SIDE = 4096
+
+
+def check_size(actual):
+    if actual > MAX_MODEL_BYTES:
+        raise PipelineError(
+            "glb_too_large",
+            f"Размер GLB — {actual} байт. Допустимо до {MAX_MODEL_BYTES} байт (64 МиБ).",
+            "Уменьшите набор снимков и повторите построение.",
+            actualBytes=actual,
+            maxBytes=MAX_MODEL_BYTES,
+        )
+
+
+def check_atlas_size(width, height):
+    if max(width, height) > MAX_ATLAS_SIDE:
+        raise PipelineError(
+            "atlas_too_large",
+            f"Размер текстуры — {width} × {height}. Допустимо до {MAX_ATLAS_SIDE} × {MAX_ATLAS_SIDE} пикселей.",
+            "Уменьшите набор снимков и повторите построение.",
+            width=width,
+            height=height,
+            maxSide=MAX_ATLAS_SIDE,
+        )
 
 
 def _require(condition):
@@ -41,6 +68,8 @@ def _chunks(data: bytes):
 
 def _read_resources(doc, binary):
     _require(doc["asset"]["version"] == "2.0" and not doc.get("extensionsRequired"))
+    _require(not doc.get("extensionsUsed"))
+    _require(len(doc["images"]) == len(doc["textures"]) == 1)
     _require(len(doc["buffers"]) == 1 and "uri" not in doc["buffers"][0])
     size = doc["buffers"][0]["byteLength"]
     _require(0 <= len(binary) - size <= 3)
@@ -56,11 +85,15 @@ def _read_resources(doc, binary):
         encoded = _item(views, image["bufferView"])
         with Image.open(BytesIO(encoded), formats=["JPEG", "PNG"]) as texture:
             _require(Image.MIME[texture.format] == image["mimeType"])
+            check_atlas_size(*texture.size)
             texture.load()
     for texture in doc["textures"]:
         _item(doc["images"], texture["source"])
     for material in doc["materials"]:
-        ref = material["pbrMetallicRoughness"]["baseColorTexture"]
+        pbr = material["pbrMetallicRoughness"]
+        factor = pbr.get("baseColorFactor", [1, 1, 1, 1])
+        _require(len(factor) == 4 and all(0 <= value <= 1 for value in factor))
+        ref = pbr["baseColorTexture"]
         _require(ref.get("texCoord", 0) == 0)
         _item(doc["textures"], ref["index"])
 
@@ -81,8 +114,8 @@ def _read_resources(doc, binary):
     return arrays
 
 
-def _validate(path: Path) -> dict:
-    doc, binary = _chunks(path.read_bytes())
+def _validate(data: bytes) -> dict:
+    doc, binary = _chunks(data)
     arrays = _read_resources(doc, binary)
     scene = _item(doc["scenes"], doc["scene"])
     _require(scene["extras"]["scale"] == "relative")
@@ -114,6 +147,7 @@ def _validate(path: Path) -> dict:
             indices = _item(arrays, primitive["indices"])
             _require(xyz.dtype.kind == uv.dtype.kind == "f")
             _require(len(xyz) >= 3 and xyz.shape[1] == 3 and uv.shape == (len(xyz), 2))
+            _require(((0 <= uv) & (uv <= 1)).all())
             _require(indices.dtype.kind == "u" and indices.shape[1] == 1)
             _require(len(indices) >= 3 and len(indices) % 3 == 0)
             faces = indices.reshape(-1, 3)
@@ -129,13 +163,19 @@ def _validate(path: Path) -> dict:
         "triangles": triangles,
         "textures": len(doc["images"]),
         "materials": len(doc["materials"]),
-        "bytes": path.stat().st_size,
+        "bytes": len(data),
     }
 
 
-def validate_glb(path: Path) -> dict:
+def validate_glb(path: Path, expected_sha256: str | None = None) -> dict:
     try:
-        return _validate(path)
+        check_size(path.stat().st_size)
+        with path.open("rb") as stream:
+            data = stream.read(MAX_MODEL_BYTES + 1)
+        check_size(len(data))
+        if expected_sha256 is not None:
+            _require(hashlib.sha256(data).hexdigest() == expected_sha256)
+        return _validate(data)
     except (
         ValueError,
         TypeError,

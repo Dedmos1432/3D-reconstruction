@@ -347,8 +347,10 @@ class RunStore:
                 ),
             )
             if model is not None:
-                if len(used) < 3 or model["file"] != (
-                    self.folder(run, row["pass_no"]) / "model.glb"
+                if (
+                    model["project"] != row["owner"]
+                    or len(used) < 3
+                    or model["file"] != (self.folder(run, row["pass_no"]) / "model.glb")
                 ):
                     raise conflict()
                 report = model["mesh_check"]
@@ -379,6 +381,29 @@ class RunStore:
                 ),
             )
 
+    def discard_unregistered(self, run, pass_no):
+        """Не трогаем файл при неоднозначном исходе транзакции или чужой ссылке."""
+        with self.projects.transaction() as db:
+            row = _run(db, run)
+            if row["status"] != "ERROR" or row["pass_no"] != pass_no:
+                return
+            folder = self.folder(run, pass_no)
+            if folder.resolve() != folder:
+                return
+            for name in ("model.pending", "model.glb"):
+                path = folder / name
+                key = path.relative_to(self.work).as_posix()
+                if db.execute(
+                    "SELECT 1 FROM models WHERE run_id=? OR file_key=?",
+                    (row["id"], key),
+                ).fetchone():
+                    continue
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    # Файл недоступен через API даже при блокировке удаления.
+                    continue
+
     def fail(self, run, error):
         keys = self.status(run)["photoIds"]
         self.complete(
@@ -403,8 +428,10 @@ class RunStore:
                 "createdAt": row["created_at"],
                 "status": row["status"],
                 "currentStage": "MESH_GENERATION"
-                if row["legacy"] and row["stage"] == "TEXTURING"
+                if row["stage"] == "MESH_VERIFICATION"
+                or (row["legacy"] and row["stage"] == "TEXTURING")
                 else row["stage"],
+                "stageDetail": row["stage"],
                 "passNumber": row["pass_no"],
                 "error": json.loads(row["error"]) if row["error"] else None,
                 "usedPhotoIds": [p["client_id"] for p in frames if p["used"] == 1],
@@ -467,4 +494,12 @@ class RunStore:
                     "Файл модели недоступен.",
                     "Проверьте хранилище сервера.",
                 )
+            with path.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != model["sha256"]:
+                    raise JobError(
+                        500,
+                        "damaged_model",
+                        "Контрольная сумма модели не совпала.",
+                        "Проверьте хранилище сервера и повторите построение.",
+                    )
             return path

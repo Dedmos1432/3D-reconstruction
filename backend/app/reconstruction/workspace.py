@@ -15,7 +15,7 @@ STAGES = {
     "fusion": "MVS",
     "filtering": "MVS",
     "mesh": "MESH_GENERATION",
-    "mesh_verification": "MESH_GENERATION",
+    "mesh_verification": "MESH_VERIFICATION",
     "texturing": "TEXTURING",
     "packaging": "SAVING",
     "validation": "SAVING",
@@ -46,7 +46,9 @@ class Workspace:
 
             self.run = root.parent.name
             self.store = RunStore(root.parents[2], initialize=False)
-            self.pass_no = self.store.status(self.run)["passNumber"]
+            state = self.store.status(self.run)
+            self.pass_no = state["passNumber"]
+            self.project = state["projectId"]
             if root != self.store.folder(self.run, self.pass_no):
                 raise ValueError("Неверный каталог прохода.")
 

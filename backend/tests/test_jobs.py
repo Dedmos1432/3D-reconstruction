@@ -189,7 +189,10 @@ class JobTests(IsolatedAsyncioTestCase):
         self.assertEqual((await self.post(form())).status_code, 202)
         store = self.queue.store
         self.assertEqual(store.claim(), "r1")
-        store.checkpoint("r1", 1, "MESH_GENERATION")
+        store.checkpoint("r1", 1, "MESH_VERIFICATION")
+        progress = (await self.client.get(self.url + "/r1")).json()
+        self.assertEqual(progress["currentStage"], "MESH_GENERATION")
+        self.assertEqual(progress["stageDetail"], "MESH_VERIFICATION")
         registered = ["p000001", "p000002", "p000003"]
         sparse = {"points": [], "cameras": [], "registered": registered}
         with self.assertRaises(PipelineError) as error:

@@ -155,6 +155,11 @@ def compute(root: Path, *, full: bool = False, managed: bool = False) -> None:
     if result["status"] == "error":
         result["stage"] = current_stage(root, stage)
         if sparse is not None:
+            details = result["error"]["details"]
+            if not {"photo_id", "photo_ids"}.intersection(details) and result[
+                "stage"
+            ] in ("texturing", "packaging", "validation"):
+                details["photo_ids"] = sparse["registered"]
             result["registered"] = sparse["registered"]
             result["sfm"] = "sfm.json"
     result.update(
@@ -168,6 +173,8 @@ def compute(root: Path, *, full: bool = False, managed: bool = False) -> None:
         components=packet.get("components", []),
         unregistered=unregistered(packet, result),
     )
+    if managed:
+        result["projectId"] = work.project
     save_json(root / "result.json", result)
 
 

@@ -2,6 +2,7 @@
 
 import json
 import struct
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -12,7 +13,12 @@ from PIL import Image
 
 from app.reconstruction.export import pack_obj, to_gltf
 from app.reconstruction.full import save_model
-from app.reconstruction.glb import _chunks, validate_glb
+from app.reconstruction.glb import (
+    MAX_MODEL_BYTES,
+    _chunks,
+    _read_resources,
+    validate_glb,
+)
 from app.reconstruction.models import PipelineError
 from app.reconstruction.workspace import Workspace
 
@@ -133,6 +139,8 @@ class GlbTests(TestCase):
             ("POSITION", bytes(36)),
             ("TEXCOORD_0", struct.pack("<f", float("inf"))),
             ("TEXCOORD_0", bytes(24)),
+            ("TEXCOORD_0", struct.pack("<f", -0.01)),
+            ("TEXCOORD_0", struct.pack("<f", 1.01)),
         ]:
             with self.subTest(name=name, value=value):
                 data = bytearray(binary)
@@ -140,6 +148,86 @@ class GlbTests(TestCase):
                 offset = doc["bufferViews"][accessor["bufferView"]].get("byteOffset", 0)
                 data[offset : offset + len(value)] = value
                 self.reject(encode(doc, data))
+
+    def test_exact_glb_limit_and_first_byte_over(self):
+        doc, binary = _chunks(self.data)
+        doc["buffers"][0]["byteLength"] = MAX_MODEL_BYTES
+        length = len(encode(doc, binary)) - len(binary)
+        doc["buffers"][0]["byteLength"] -= length
+        prefix = bytearray(encode(doc, binary))
+        struct.pack_into("<I", prefix, 8, MAX_MODEL_BYTES)
+        struct.pack_into("<I", prefix, length - 8, MAX_MODEL_BYTES - length)
+        with self.model.open("wb") as out:
+            out.write(prefix)
+            out.truncate(MAX_MODEL_BYTES)
+        self.assertEqual(validate_glb(self.model)["bytes"], MAX_MODEL_BYTES)
+        with self.model.open("ab") as out:
+            out.write(b"x")
+        with self.assertRaises(PipelineError) as raised:
+            validate_glb(self.model)
+        error = raised.exception.error
+        self.assertEqual(error["code"], "glb_too_large")
+        self.assertEqual(
+            error["details"], {"actualBytes": 67108865, "maxBytes": 67108864}
+        )
+        self.assertIn("67108865", error["message"])
+        self.assertIn("67108864", error["message"])
+
+    def test_atlas_limits_from_decoded_dimensions(self):
+        doc, binary = _chunks(self.data)
+        for side in (4096, 4097):
+            jpeg = BytesIO()
+            Image.new("RGB", (side, 2)).save(jpeg, "PNG")
+            payload = jpeg.getvalue()
+            doc["images"][0]["bufferView"] = len(doc["bufferViews"])
+            doc["bufferViews"].append(
+                {"buffer": 0, "byteOffset": len(binary), "byteLength": len(payload)}
+            )
+            doc["buffers"][0]["byteLength"] = len(binary) + len(payload)
+            self.model.write_bytes(
+                encode(doc, binary.tobytes() + payload + b"\0" * (-len(payload) % 4))
+            )
+            if side == 4096:
+                self.assertEqual(validate_glb(self.model)["textures"], 1)
+            else:
+                with self.assertRaises(PipelineError) as raised:
+                    validate_glb(self.model)
+                error = raised.exception.error
+                self.assertEqual(error["code"], "atlas_too_large")
+                self.assertEqual(
+                    error["details"], {"width": 4097, "height": 2, "maxSide": 4096}
+                )
+                self.assertIn("4097", error["message"])
+                self.assertIn("4096", error["message"])
+        doc, binary = _chunks(self.data)
+        doc["images"].append(doc["images"][0])
+        self.reject(encode(doc, binary))
+
+    def test_remaps_two_materials_to_single_atlas(self):
+        Image.new("RGB", (6, 3), (200, 30, 10)).save(self.root / "other.png")
+        with (self.root / "test.mtl").open("a") as stream:
+            stream.write("newmtl other\nKd 1 1 1\nmap_Kd other.png\n")
+        self.obj.write_text(
+            self.obj.read_text().replace("vt 0 0", "v 2 1 2\nvt 0 0")
+            + "usemtl other\nf 2/1 4/2 3/3\n",
+            encoding="ascii",
+        )
+        stats = {}
+        pack_obj(self.obj, self.model, self.camera, stats)
+        self.assertEqual(stats["source_atlases"], 2)
+        self.assertEqual(validate_glb(self.model)["textures"], 1)
+        doc, binary = _chunks(self.model.read_bytes())
+        arrays = _read_resources(doc, binary)
+        view = doc["bufferViews"][doc["images"][0]["bufferView"]]
+        start = view["byteOffset"]
+        atlas = Image.open(BytesIO(binary[start : start + view["byteLength"]]))
+        colors = set()
+        for mesh in doc["meshes"]:
+            for primitive in mesh["primitives"]:
+                uv = arrays[primitive["attributes"]["TEXCOORD_0"]]
+                center = uv.mean(0) * atlas.size
+                colors.add(atlas.getpixel(tuple(center.astype(int))))
+        self.assertEqual(colors, {(50, 70, 90), (200, 30, 10)})
 
     def test_no_usable_uv_is_not_a_success(self):
         self.obj.write_text(
