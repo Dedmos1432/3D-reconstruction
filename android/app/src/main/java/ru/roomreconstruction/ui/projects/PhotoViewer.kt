@@ -69,10 +69,21 @@ internal fun PhotoImage(
     thumbnail: Boolean,
     description: String? = null,
 ) {
+    PhotoImage(id, viewModel::image, modifier, thumbnail, description)
+}
+
+@Composable
+internal fun PhotoImage(
+    id: String,
+    load: suspend (String, Boolean) -> ImageBitmap?,
+    modifier: Modifier,
+    thumbnail: Boolean,
+    description: String? = null,
+) {
     var image by remember(id, thumbnail) { mutableStateOf<ImageBitmap?>(null) }
     var failed by remember(id, thumbnail) { mutableStateOf(false) }
     LaunchedEffect(id, thumbnail) {
-        image = viewModel.image(id, thumbnail)
+        image = load(id, thumbnail)
         failed = image == null
     }
     Box(modifier, contentAlignment = Alignment.Center) {

@@ -22,6 +22,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import ru.roomreconstruction.R
 import ru.roomreconstruction.domain.MAX_PHOTOS
 import ru.roomreconstruction.domain.Photo
@@ -36,6 +38,9 @@ internal fun ProjectDetailsScreen(
     onBack: () -> Unit,
     onDelete: (Project) -> Unit,
     onOpenModel: (String, String) -> Unit,
+    onOpenStatus: (String, String) -> Unit,
+    showHistory: Boolean = false,
+    onHistoryShown: () -> Unit = {},
 ) {
     val state by viewModel.details.collectAsStateWithLifecycle()
     val excluded by viewModel.excluded.collectAsStateWithLifecycle()
@@ -48,6 +53,18 @@ internal fun ProjectDetailsScreen(
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
     var showExcluded by rememberSaveable { mutableStateOf(false) }
     val grid = rememberLazyGridState()
+    val historyRefreshFailed by viewModel.historyRefreshFailed.collectAsStateWithLifecycle()
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { viewModel.refresh() }
+    LaunchedEffect(viewModel) {
+        viewModel.startedRuns.collect { run -> onOpenStatus(viewModel.projectId, run) }
+    }
+    LaunchedEffect(showHistory, details, historyState) {
+        if (showHistory && details != null && historyState is LoadState.Content) {
+            val visibleCount = if (showExcluded) excludedPhotos.size else details.photos.size
+            if (history.isNotEmpty()) grid.scrollToItem(visibleCount + 2)
+            onHistoryShown()
+        }
+    }
     LaunchedEffect(excludedPhotos) {
         if (excluded is LoadState.Content && excludedPhotos.isEmpty()) showExcluded = false
     }
@@ -104,8 +121,13 @@ internal fun ProjectDetailsScreen(
                                 PhotoTile(item.id, index, viewModel) { selected = item.id }
                             }
                             item(span = { GridItemSpan(maxLineSpan) }) {
-                                ReconstructionSections(details, report.busy, viewModel) {
-                                    onOpenModel(details.project.id, it)
+                                ReconstructionSections(details, report.busy, viewModel,
+                                    open = { onOpenModel(details.project.id, it) },
+                                    status = { onOpenStatus(details.project.id, it) },
+                                )
+                                if (historyRefreshFailed) {
+                                    Text(stringResource(R.string.history_offline))
+                                    TextButton(onClick = viewModel::refresh) { Text(stringResource(R.string.update_status)) }
                                 }
                             }
                             if (historyState is LoadState.ReadError) {
@@ -123,9 +145,10 @@ internal fun ProjectDetailsScreen(
                                     )
                                 }
                                 items(history, key = { it.run.id }, span = { GridItemSpan(maxLineSpan) }) { entry ->
-                                    RunHistoryCard(entry, viewModel) {
-                                        onOpenModel(details.project.id, entry.run.id)
-                                    }
+                                    RunHistoryCard(entry, viewModel,
+                                        open = { onOpenModel(details.project.id, entry.run.id) },
+                                        status = { onOpenStatus(details.project.id, entry.run.id) },
+                                    )
                                 }
                             }
                         }
@@ -216,6 +239,7 @@ private fun ReconstructionSections(
     importing: Boolean,
     viewModel: ProjectDetailsViewModel,
     open: (String) -> Unit,
+    status: (String) -> Unit,
 ) {
     val context = LocalContext.current
     val starting by viewModel.isStarting.collectAsStateWithLifecycle()
@@ -243,6 +267,7 @@ private fun ReconstructionSections(
         ) {
             if (run != null) {
                 RunLabel(run.status)
+                TextButton(onClick = { status(run.id) }) { Text(stringResource(R.string.run_status)) }
                 if (run.status == RunStatus.PROCESSING) {
                     run.currentStage?.let { Text(stringResource(it.label())) }
                 }

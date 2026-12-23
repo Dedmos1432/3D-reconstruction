@@ -52,6 +52,9 @@ internal interface ReconstructionApi {
     @POST("api/reconstructions")
     suspend fun submit(@Body body: MultipartBody): Response<ResponseBody>
 
+    @GET("api/projects/{project}/runs")
+    suspend fun history(@Path("project") project: String): Response<ResponseBody>
+
     @GET("api/reconstructions/{runId}")
     suspend fun status(@Path("runId") id: String, @Query("projectId") project: String): Response<ResponseBody>
 
@@ -107,12 +110,25 @@ internal fun Response<ResponseBody>.checked(): ResponseBody {
     error("Некорректный ответ сервера.")
 }
 
+internal data class ServerRunIdentity(val number: Long, val createdAt: Long) {
+    companion object {
+        fun parse(json: JSONObject): ServerRunIdentity? {
+            if (!json.has("runNumber")) return null // Older server responses.
+            val number = json.getLong("runNumber")
+            val createdAt = json.getLong("createdAt")
+            require(number > 0 && createdAt > 0)
+            return ServerRunIdentity(number, createdAt)
+        }
+    }
+}
+
 internal data class RunStatusDto(
     val status: RunStatus,
     val stage: RunStage?,
     val report: Map<String, String?>,
     val error: String?,
     val checksum: String?,
+    val identity: ServerRunIdentity?,
 ) {
     companion object {
         fun parse(json: JSONObject, request: RunRequestDto): RunStatusDto {
@@ -146,7 +162,8 @@ internal data class RunStatusDto(
                 require(used.length() >= 3)
                 json.getString("modelSha256").also { require(it.matches(Regex("[a-f0-9]{64}"))) }
             } else null
-            return RunStatusDto(status, stage, report, error, checksum)
+            val identity = ServerRunIdentity.parse(json)
+            return RunStatusDto(status, stage, report, error, checksum, identity)
         }
     }
 }

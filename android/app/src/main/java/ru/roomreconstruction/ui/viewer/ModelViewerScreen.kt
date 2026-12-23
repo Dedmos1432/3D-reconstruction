@@ -31,7 +31,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import ru.roomreconstruction.R
 
 @Composable
-internal fun ModelViewerScreen(viewModel: ModelViewerViewModel, onBack: () -> Unit) {
+internal fun ModelViewerScreen(viewModel: ModelViewerViewModel, onBack: () -> Unit, onHistory: () -> Unit) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val exporting by viewModel.exporting.collectAsStateWithLifecycle()
     val message by viewModel.message.collectAsStateWithLifecycle()
@@ -74,7 +74,7 @@ internal fun ModelViewerScreen(viewModel: ModelViewerViewModel, onBack: () -> Un
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 IconButton(onClick = onBack, enabled = !exporting) {
-                    Icon(painterResource(R.drawable.ic_back), stringResource(R.string.back_to_project), tint = Color.White)
+                    Icon(painterResource(R.drawable.ic_back), stringResource(R.string.back_to_status), tint = Color.White)
                 }
                 Text(
                     stringResource(R.string.model), Modifier.weight(1f),
@@ -87,9 +87,9 @@ internal fun ModelViewerScreen(viewModel: ModelViewerViewModel, onBack: () -> Un
             Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                 val model = state
                 when {
-                    model is ViewerState.Error -> ViewerError(model.message, viewModel::load)
+                    model is ViewerState.Error -> ViewerError(model.message, viewModel::load, onHistory)
                     model is ViewerState.Loaded && (!supported || rendered == false) ->
-                        ViewerError(R.string.renderer_failed, if (supported) viewModel::load else null)
+                        ViewerError(R.string.renderer_failed, if (supported) viewModel::load else null, onHistory)
                     model is ViewerState.Loaded -> {
                         val label = stringResource(R.string.viewer_gestures)
                         AndroidView(
@@ -163,7 +163,7 @@ internal fun ModelViewerScreen(viewModel: ModelViewerViewModel, onBack: () -> Un
 }
 
 @Composable
-private fun ViewerError(message: Int, retry: (() -> Unit)?) {
+private fun ViewerError(message: Int, retry: (() -> Unit)?, onHistory: () -> Unit) {
     Column(
         Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -172,5 +172,6 @@ private fun ViewerError(message: Int, retry: (() -> Unit)?) {
         if (retry != null) FilledTonalButton(onClick = retry) {
             Text(stringResource(R.string.retry_view))
         }
+        FilledTonalButton(onClick = onHistory) { Text(stringResource(R.string.back_to_history)) }
     }
 }

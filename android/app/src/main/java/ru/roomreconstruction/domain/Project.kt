@@ -35,7 +35,11 @@ data class ProjectDetails(
 
 data class Photo(val id: String, val width: Int, val height: Int, val orientation: Int?)
 
-enum class RunStatus { QUEUED, PROCESSING, READY, ERROR }
+enum class RunStatus {
+    QUEUED, PROCESSING, READY, ERROR;
+
+    val active: Boolean get() = this == QUEUED || this == PROCESSING
+}
 
 enum class RunStage { PREPARATION, MATCHING, SFM, MVS, MODEL, MESH_VERIFICATION, TEXTURING, SAVING }
 
@@ -46,6 +50,7 @@ data class ReconstructionRun(
     val currentStage: RunStage?,
     val processingParameters: String,
     val errorMessage: String?,
+    val serverNumber: Long? = null,
 )
 
 data class ReconstructionModel(val id: String, val runId: String)

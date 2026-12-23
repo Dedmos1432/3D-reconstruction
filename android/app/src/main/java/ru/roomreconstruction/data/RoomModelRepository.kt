@@ -16,6 +16,7 @@ import ru.roomreconstruction.data.local.ProjectFiles
 import ru.roomreconstruction.domain.HistoryEntry
 import ru.roomreconstruction.domain.MissingModel
 import ru.roomreconstruction.domain.ModelRepository
+import ru.roomreconstruction.domain.OpenedModel
 import ru.roomreconstruction.domain.ReconstructionRun
 import ru.roomreconstruction.domain.RunPhoto
 
@@ -31,7 +32,10 @@ internal class RoomModelRepository @Inject constructor(
         rows.map { row ->
             val r = row.run
             HistoryEntry(
-                ReconstructionRun(r.id, r.createdAt, r.status, r.currentStage, r.processingParameters, r.errorMessage),
+                ReconstructionRun(
+                    r.id, r.serverCreatedAt?.div(1_000_000) ?: r.createdAt, r.status,
+                    r.currentStage, r.processingParameters, r.errorMessage, r.serverNumber,
+                ),
                 row.modelId != null,
                 row.photos.sortedBy { it.photoId }.map { RunPhoto(it.photoId, it.isUsed, it.exclusionReason) },
             )
@@ -49,20 +53,26 @@ internal class RoomModelRepository @Inject constructor(
 
     override suspend fun open(project: String, run: String) = withContext(Dispatchers.IO) {
         val (file, checksum) = registered(project, run)
-        GlbVerifier.verify(file, checksum, incoming = false)
+        val (scene, bytes) = GlbVerifier.open(file, checksum)
+        OpenedModel(project, run, scene, bytes)
     }
 
-    override suspend fun export(project: String, run: String, checksum: String, destination: String) {
+    override suspend fun export(model: OpenedModel, destination: String) {
         withContext(Dispatchers.IO) {
             val uri = destination.toUri()
             require(uri.scheme == "content")
-            val (file, stored) = registered(project, run)
-            check(stored == null || stored == checksum)
-            // Источник мог измениться, пока был открыт системный диалог.
-            GlbVerifier.verify(file, checksum, incoming = false)
+            val record = dao.registered(model.projectId, model.runId) ?: throw MissingModel()
+            val checksum = model.scene.checksum
+            check(record.sha256 == null || record.sha256 == checksum)
             val resolver = context.contentResolver
-            file.inputStream().use { input ->
-                checkNotNull(resolver.openOutputStream(uri, "wt")).use { output -> input.copyTo(output) }
+            val source = model.bytes.asReadOnlyBuffer()
+            checkNotNull(resolver.openOutputStream(uri, "wt")).use { output ->
+                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                while (source.hasRemaining()) {
+                    val count = minOf(source.remaining(), buffer.size)
+                    source.get(buffer, 0, count)
+                    output.write(buffer, 0, count)
+                }
             }
             val digest = MessageDigest.getInstance("SHA-256")
             checkNotNull(resolver.openInputStream(uri)).use { input ->

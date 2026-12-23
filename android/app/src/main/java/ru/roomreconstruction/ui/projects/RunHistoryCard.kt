@@ -19,7 +19,7 @@ import ru.roomreconstruction.domain.HistoryEntry
 import ru.roomreconstruction.domain.RunStatus
 
 @Composable
-internal fun RunHistoryCard(entry: HistoryEntry, viewModel: ProjectDetailsViewModel, open: () -> Unit) {
+internal fun RunHistoryCard(entry: HistoryEntry, viewModel: ProjectDetailsViewModel, open: () -> Unit, status: () -> Unit) {
     val run = entry.run
     val time = remember(run.createdAt) {
         SimpleDateFormat("d MMM yyyy · HH:mm:ss", Locale.forLanguageTag("ru")).format(Date(run.createdAt))
@@ -30,6 +30,8 @@ internal fun RunHistoryCard(entry: HistoryEntry, viewModel: ProjectDetailsViewMo
             Text(time, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(4.dp))
             RunLabel(run.status)
+            Text(run.serverNumber?.let { stringResource(R.string.run_number, it) }
+                ?: stringResource(R.string.run_id, run.id), style = MaterialTheme.typography.bodySmall)
             if (run.status == RunStatus.PROCESSING) {
                 run.currentStage?.let { Text(stringResource(it.label())) }
             }
@@ -46,6 +48,7 @@ internal fun RunHistoryCard(entry: HistoryEntry, viewModel: ProjectDetailsViewMo
                 Modifier.padding(top = 6.dp), color = MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.bodyMedium,
             )
+            TextButton(onClick = status) { Text(stringResource(R.string.run_status)) }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = { expanded = !expanded }, contentPadding = PaddingValues(horizontal = 2.dp)) {
                     Text(stringResource(if (expanded) R.string.hide_run_photos else R.string.run_photos))

@@ -10,6 +10,9 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -23,6 +26,7 @@ import ru.roomreconstruction.domain.PhotoException
 import ru.roomreconstruction.domain.PhotoResult
 import ru.roomreconstruction.domain.PhotoSource
 import ru.roomreconstruction.domain.ProjectRepository
+import ru.roomreconstruction.domain.ReconstructionRepository
 
 internal data class ImportState(
     val total: Int = 0,
@@ -49,10 +53,11 @@ internal class ProjectDetailsViewModel @Inject constructor(
     private val photos: PhotoRepository,
     private val images: PhotoImageLoader,
     private val startReconstruction: StartReconstructionUseCase,
+    private val reconstruction: ReconstructionRepository,
     private val importPhotos: ImportPhotosUseCase,
     @param:ApplicationContext private val context: Context,
 ) : ViewModel() {
-    private val projectId = checkNotNull(savedStateHandle.get<String>("projectId"))
+    val projectId = checkNotNull(savedStateHandle.get<String>("projectId"))
     val history = observe(models.history(projectId))
     val details = observe(repository.observeDetails(projectId))
     val excluded = observe(photos.observeExcluded(projectId))
@@ -65,6 +70,24 @@ internal class ProjectDetailsViewModel @Inject constructor(
     val isStarting = starting.asStateFlow()
     private val launchFailure = MutableStateFlow<Int?>(null)
     val launchError = launchFailure.asStateFlow()
+    private val started = Channel<String>(Channel.BUFFERED)
+    val startedRuns = started.receiveAsFlow()
+    private var refreshJob: Job? = null
+    private val refreshFailed = MutableStateFlow(false)
+    val historyRefreshFailed = refreshFailed.asStateFlow()
+
+    fun refresh() {
+        if (refreshJob?.isActive == true) return
+        refreshJob = viewModelScope.launch {
+            refreshFailed.value = try {
+                !reconstruction.refreshProject(projectId)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                true
+            }
+        }
+    }
 
     fun networkDenied() {
         launchFailure.value = R.string.network_denied
@@ -75,7 +98,7 @@ internal class ProjectDetailsViewModel @Inject constructor(
         launchFailure.value = null
         viewModelScope.launch {
             try {
-                startReconstruction(projectId)
+                started.send(startReconstruction(projectId))
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {

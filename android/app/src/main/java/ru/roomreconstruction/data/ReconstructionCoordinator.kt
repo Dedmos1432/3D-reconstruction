@@ -18,6 +18,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import ru.roomreconstruction.R
 import ru.roomreconstruction.data.local.AtlasTooLarge
@@ -27,6 +29,7 @@ import ru.roomreconstruction.data.remote.ReconstructionApi
 import ru.roomreconstruction.data.remote.RemoteFailure
 import ru.roomreconstruction.data.remote.RunRequestDto
 import ru.roomreconstruction.data.remote.RunStatusDto
+import ru.roomreconstruction.data.remote.ServerRunIdentity
 import ru.roomreconstruction.data.remote.checked
 import ru.roomreconstruction.data.remote.explanation
 import ru.roomreconstruction.domain.MAX_PHOTOS
@@ -89,52 +92,100 @@ internal class ReconstructionCoordinator @Inject constructor(
         check(receipt.optString("projectId", request.projectId) == request.projectId)
     }
 
-    suspend fun process(project: String, run: String) {
-        val local = store.active(project, run) ?: return
-        val request = RunRequestDto(project, run, local.processingParameters, store.inputs(project, run))
-        if (request.photos.size !in MIN_PHOTOS..MAX_PHOTOS) {
-            store.fail(project, run, context.getString(R.string.input_missing))
-            return
+    // UI and WorkManager use identical operations. A lock covers one HTTP
+    // exchange and its local commit, with no lock held during polling delays.
+    private val pollingLocks = Array(32) { Mutex() }
+
+    override suspend fun refresh(projectId: String, runId: String) {
+        withContext(Dispatchers.IO) { poll(projectId, runId) }
+    }
+
+    override suspend fun refreshProject(projectId: String): Boolean = withContext(Dispatchers.IO) {
+        val active = store.pending().filter { it.projectId == projectId }
+        // History is requested on entry even if all known runs have finished.
+        // Missing local snapshots cannot be imported from an unrelated client.
+        val historyAvailable = try {
+            val response = api.history(projectId)
+            if (response.code() == 404) {
+                response.errorBody()?.close()
+            } else {
+                val json = response.checked().use { JSONObject(it.string()) }
+                require(json.getString("projectId") == projectId)
+                val runs = json.getJSONArray("runs")
+                repeat(runs.length()) { index ->
+                    val row = runs.getJSONObject(index)
+                    val identity = requireNotNull(ServerRunIdentity.parse(row))
+                    store.recordServerIdentity(projectId, row.getString("runId"), identity.number, identity.createdAt)
+                }
+            }
+            true
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            false
         }
-        var report = emptyMap<String, String?>()
-        var submitted = local.status == RunStatus.PROCESSING
-        var lastStage = local.currentStage
-        var notice = local.errorMessage != null
+        for (run in active) poll(projectId, run.id)
+        historyAvailable
+    }
+
+    suspend fun process(project: String, run: String) {
         var failures = 0
-        var saving = false
-        while (store.active(project, run) != null) {
+        while (true) {
+            when (poll(project, run)) {
+                PollResult.DONE -> return
+                PollResult.PENDING -> {
+                    failures = 0
+                    delay(2_000)
+                }
+                PollResult.RETRY -> {
+                    if (++failures >= 4) throw IOException()
+                    delay(3_000L * failures)
+                }
+            }
+        }
+    }
+
+    private enum class PollResult { DONE, PENDING, RETRY }
+
+    private suspend fun poll(project: String, run: String): PollResult =
+        pollingLocks[(run.hashCode() and Int.MAX_VALUE) % pollingLocks.size].withLock {
+            val local = store.active(project, run) ?: return@withLock PollResult.DONE
+            val request = RunRequestDto(project, run, local.processingParameters, store.inputs(project, run))
+            if (request.photos.size !in MIN_PHOTOS..MAX_PHOTOS) {
+                store.fail(project, run, context.getString(R.string.input_missing))
+                return@withLock PollResult.DONE
+            }
+            var report = emptyMap<String, String?>()
+            var saving = local.currentStage == RunStage.SAVING
             try {
                 val response = api.status(run, project)
-                if (response.code() == 404 && !submitted) {
+                if (response.code() == 404 && local.status == RunStatus.QUEUED && local.serverNumber == null) {
                     response.errorBody()?.close()
                     if (request.photos.any { !it.file.isFile }) {
                         store.fail(project, run, context.getString(R.string.input_missing))
-                        return
+                        return@withLock PollResult.DONE
                     }
                     submit(request)
-                    submitted = true
-                    continue
+                    return@withLock PollResult.PENDING
                 }
                 val status = response.checked().use { RunStatusDto.parse(JSONObject(it.string()), request) }
-                submitted = true
-                if (notice) {
-                    store.connectionNotice(project, run, null)
-                    notice = false
+                status.identity?.let {
+                    if (store.recordServerIdentity(project, run, it.number, it.createdAt) != 1) {
+                        if (store.active(project, run) == null) return@withLock PollResult.DONE
+                        error("Серверные метаданные запуска изменились.")
+                    }
                 }
+                if (local.errorMessage != null) store.connectionNotice(project, run, null)
                 report = status.report
                 val stage = if (status.status == RunStatus.READY) RunStage.SAVING else status.stage
-                if (stage != null && stage != lastStage) {
-                    if (!store.advance(project, run, stage)) return
-                    lastStage = stage
+                if (stage != null && stage != local.currentStage) {
+                    if (!store.advance(project, run, stage)) return@withLock PollResult.DONE
                 }
                 when (status.status) {
-                    RunStatus.QUEUED, RunStatus.PROCESSING -> {
-                        failures = 0
-                        delay(2_000)
-                    }
+                    RunStatus.QUEUED, RunStatus.PROCESSING -> PollResult.PENDING
                     RunStatus.ERROR -> {
                         store.fail(project, run, checkNotNull(status.error), report)
-                        return
+                        PollResult.DONE
                     }
                     RunStatus.READY -> {
                         saving = true
@@ -145,7 +196,7 @@ internal class ReconstructionCoordinator @Inject constructor(
                             GlbVerifier.checkSize(body.contentLength())
                             store.save(project, run, body.byteStream(), checkNotNull(status.checksum), report)
                         }
-                        return
+                        PollResult.DONE
                     }
                 }
             } catch (error: CancellationException) {
@@ -153,31 +204,28 @@ internal class ReconstructionCoordinator @Inject constructor(
             } catch (error: ModelTooLarge) {
                 val message = context.getString(R.string.model_over_limit, error.bytes, GlbVerifier.MAX_BYTES)
                 store.fail(project, run, message, report)
-                return
+                PollResult.DONE
             } catch (error: AtlasTooLarge) {
                 val message = context.getString(
                     R.string.atlas_over_limit, error.width, error.height, GlbVerifier.MAX_SIDE,
                 )
                 store.fail(project, run, message, report)
-                return
+                PollResult.DONE
             } catch (error: RemoteFailure) {
                 store.fail(project, run, error.explanation, report)
-                return
+                PollResult.DONE
             } catch (error: IOException) {
                 currentCoroutineContext().ensureActive()
-                if (!notice) {
-                    val message = if (saving) R.string.model_save_failed else R.string.connection_failed
-                    store.connectionNotice(project, run, context.getString(message))
-                    notice = true
-                }
-                // WorkManager повторит запрос с тем же runId. Ошибка сети не завершает запуск.
-                if (++failures >= 4) throw error
-                delay(3_000L * failures)
+                val message = if (saving) R.string.model_save_retry else R.string.connection_failed
+                store.connectionNotice(project, run, context.getString(message))
+                PollResult.RETRY
+            } catch (_: SecurityException) {
+                store.connectionNotice(project, run, context.getString(R.string.connection_failed))
+                PollResult.RETRY
             } catch (_: Exception) {
                 val message = if (saving) R.string.model_save_failed else R.string.response_failed
                 store.fail(project, run, context.getString(message), report)
-                return
+                PollResult.DONE
             }
         }
-    }
 }

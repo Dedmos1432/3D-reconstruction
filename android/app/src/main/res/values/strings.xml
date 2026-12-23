@@ -135,4 +135,15 @@
         <item quantity="many">Для запуска нужно ещё %d снимков</item>
         <item quantity="other">Для запуска нужно ещё %d снимков</item>
     </plurals>
+    <string name="run_status">Состояние реконструкции</string>
+    <string name="run_number">Запуск № %1$d</string>
+    <string name="run_id">Запуск %1$s</string>
+    <string name="run_missing">Запуск недоступен. Вернитесь к проекту.</string>
+    <string name="update_status">Обновить статус</string>
+    <string name="fix_selection">Исправить набор</string>
+    <string name="last_confirmed_status">Последнее подтверждённое состояние</string>
+    <string name="history_offline">Не удалось обновить данные с сервера. Показаны сохранённые сведения. Проверьте соединение.</string>
+    <string name="model_save_retry">Не удалось получить или сохранить модель. Проверьте соединение и свободное место, затем обновите статус.</string>
+    <string name="back_to_status">К состоянию запуска</string>
+    <string name="back_to_history">К истории запусков</string>
 </resources>

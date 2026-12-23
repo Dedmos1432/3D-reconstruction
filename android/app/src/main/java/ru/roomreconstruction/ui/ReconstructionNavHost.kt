@@ -18,6 +18,7 @@ import ru.roomreconstruction.ui.projects.ProjectDetailsViewModel
 import ru.roomreconstruction.ui.projects.ProjectDialogContent
 import ru.roomreconstruction.ui.projects.ProjectsScreen
 import ru.roomreconstruction.ui.projects.ProjectsViewModel
+import ru.roomreconstruction.ui.projects.RunStatusScreen
 
 private const val PROJECTS = "projects"
 
@@ -28,6 +29,14 @@ fun ReconstructionNavHost(viewModel: ProjectsViewModel = hiltViewModel()) {
 
     fun openProject(id: String) {
         navController.navigate("$PROJECTS/${Uri.encode(id)}") { launchSingleTop = true }
+    }
+
+    fun openStatus(project: String, run: String) {
+        navController.navigate("$PROJECTS/${Uri.encode(project)}/runs/${Uri.encode(run)}") { launchSingleTop = true }
+    }
+
+    fun openModel(project: String, run: String) {
+        navController.navigate("$PROJECTS/${Uri.encode(project)}/model/${Uri.encode(run)}") { launchSingleTop = true }
     }
 
     LaunchedEffect(viewModel, navController) {
@@ -47,17 +56,33 @@ fun ReconstructionNavHost(viewModel: ProjectsViewModel = hiltViewModel()) {
         composable(
             "$PROJECTS/{projectId}",
             arguments = listOf(navArgument("projectId") { type = NavType.StringType }),
-        ) {
+        ) { entry ->
             val detailsViewModel: ProjectDetailsViewModel = hiltViewModel()
+            val showHistory by entry.savedStateHandle.getStateFlow("showHistory", false).collectAsStateWithLifecycle()
             ProjectDetailsScreen(
                 viewModel = detailsViewModel,
                 onBack = { navController.popBackStack() },
                 onDelete = viewModel::requestDeletion,
                 onOpenModel = { project, run ->
-                    navController.navigate("$PROJECTS/${Uri.encode(project)}/model/${Uri.encode(run)}") {
-                        launchSingleTop = true
-                    }
+                    openStatus(project, run)
+                    openModel(project, run)
                 },
+                onOpenStatus = ::openStatus,
+                showHistory = showHistory,
+                onHistoryShown = { entry.savedStateHandle["showHistory"] = false },
+            )
+        }
+        composable(
+            "$PROJECTS/{projectId}/runs/{runId}",
+            arguments = listOf(
+                navArgument("projectId") { type = NavType.StringType },
+                navArgument("runId") { type = NavType.StringType },
+            ),
+        ) { entry ->
+            RunStatusScreen(
+                hiltViewModel(),
+                onBack = { navController.popBackStack() },
+                onOpen = { openModel(checkNotNull(entry.arguments?.getString("projectId")), checkNotNull(entry.arguments?.getString("runId"))) },
             )
         }
         composable(
@@ -66,8 +91,13 @@ fun ReconstructionNavHost(viewModel: ProjectsViewModel = hiltViewModel()) {
                 navArgument("projectId") { type = NavType.StringType },
                 navArgument("runId") { type = NavType.StringType },
             ),
-        ) {
-            ModelViewerScreen(hiltViewModel()) { navController.popBackStack() }
+        ) { entry ->
+            ModelViewerScreen(hiltViewModel(), onBack = { navController.popBackStack() }, onHistory = {
+                val project = checkNotNull(entry.arguments?.getString("projectId"))
+                val route = "$PROJECTS/${Uri.encode(project)}"
+                navController.getBackStackEntry(route).savedStateHandle["showHistory"] = true
+                navController.popBackStack(route, inclusive = false)
+            })
         }
     }
     dialog?.let { ProjectDialogContent(it, viewModel::confirm, viewModel::dismiss) }

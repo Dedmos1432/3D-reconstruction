@@ -15,12 +15,14 @@ import kotlinx.coroutines.withContext
 import ru.roomreconstruction.R
 import ru.roomreconstruction.domain.MissingModel
 import ru.roomreconstruction.domain.ModelRepository
-import ru.roomreconstruction.domain.ModelScene
+import ru.roomreconstruction.domain.OpenedModel
 
 internal sealed interface ViewerState {
     data object Loading : ViewerState
     class Error(val message: Int) : ViewerState
-    class Loaded(val scene: ModelScene, val camera: OrbitCamera) : ViewerState
+    class Loaded(val model: OpenedModel, val camera: OrbitCamera) : ViewerState {
+        val scene get() = model.scene
+    }
 }
 
 @HiltViewModel
@@ -46,8 +48,8 @@ internal class ModelViewerViewModel @Inject constructor(
         current.value = ViewerState.Loading
         viewModelScope.launch {
             current.value = try {
-                val scene = models.open(projectId, runId)
-                withContext(Dispatchers.Default) { ViewerState.Loaded(scene, OrbitCamera(scene)) }
+                val model = models.open(projectId, runId)
+                withContext(Dispatchers.Default) { ViewerState.Loaded(model, OrbitCamera(model.scene)) }
             } catch (error: CancellationException) {
                 throw error
             } catch (_: MissingModel) {
@@ -65,7 +67,7 @@ internal class ModelViewerViewModel @Inject constructor(
         if (uri == null || !saving.compareAndSet(false, true)) return
         viewModelScope.launch {
             try {
-                models.export(projectId, runId, loaded.scene.checksum, uri.toString())
+                models.export(loaded.model, uri.toString())
                 notice.value = R.string.export_done
             } catch (error: CancellationException) {
                 throw error

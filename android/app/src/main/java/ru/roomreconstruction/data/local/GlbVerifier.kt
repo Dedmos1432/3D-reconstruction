@@ -27,17 +27,32 @@ internal object GlbVerifier {
         if (maxOf(width, height) > MAX_SIDE) throw AtlasTooLarge(width, height)
     }
 
-    fun verify(file: File, sha256: String?, incoming: Boolean): ModelScene {
+    fun verify(file: File, sha256: String?, incoming: Boolean): ModelScene =
+        read(file, sha256, incoming, snapshot = false).first
+
+    fun open(file: File, sha256: String?): Pair<ModelScene, ByteBuffer> =
+        read(file, sha256, incoming = false, snapshot = true)
+
+    private fun read(file: File, sha256: String?, incoming: Boolean, snapshot: Boolean): Pair<ModelScene, ByteBuffer> {
         // Новые пределы действуют при загрузке. Модели из прежней истории остаются доступны.
         if (incoming) checkSize(file.length())
-        val digest = MessageDigest.getInstance("SHA-256")
-        file.forEachBlock { bytes, size -> digest.update(bytes, 0, size) }
-        val actual = digest.digest().toHexString()
-        check(sha256 == null || actual == sha256)
         return file.inputStream().channel.use { channel ->
             val size = channel.size()
             require(size in 28..Int.MAX_VALUE.toLong())
-            val bytes = channel.map(FileChannel.MapMode.READ_ONLY, 0, size).order(ByteOrder.LITTLE_ENDIAN)
+            val source = if (snapshot) {
+                // Owned snapshot survives a system export dialog and changes to the disk file.
+                ByteBuffer.allocateDirect(size.toInt()).apply {
+                    while (hasRemaining()) check(channel.read(this) >= 0)
+                    check(channel.size() == size)
+                    rewind()
+                }
+            } else channel.map(FileChannel.MapMode.READ_ONLY, 0, size)
+            val raw = source.asReadOnlyBuffer()
+            val digest = MessageDigest.getInstance("SHA-256")
+            digest.update(raw.duplicate())
+            val actual = digest.digest().toHexString()
+            check(sha256 == null || actual == sha256)
+            val bytes = raw.duplicate().order(ByteOrder.LITTLE_ENDIAN)
             require(bytes.int == 0x46546C67 && bytes.int == 2 && bytes.int == size.toInt())
             val jsonSize = bytes.int
             require(bytes.int == 0x4E4F534A && jsonSize in 1..(bytes.remaining() - 8) && jsonSize % 4 == 0)
@@ -46,7 +61,7 @@ internal object GlbVerifier {
             val doc = JSONObject(json.toString(Charsets.UTF_8))
             val binSize = bytes.int
             require(bytes.int == 0x004E4942 && binSize == bytes.remaining() && binSize % 4 == 0)
-            validate(doc, bytes.slice().order(ByteOrder.LITTLE_ENDIAN), actual, incoming)
+            validate(doc, bytes.slice().order(ByteOrder.LITTLE_ENDIAN), actual, incoming) to raw
         }
     }
 

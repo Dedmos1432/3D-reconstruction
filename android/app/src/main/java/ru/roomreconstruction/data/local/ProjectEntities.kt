@@ -51,6 +51,8 @@ internal data class ReconstructionRunEntity(
     val currentStage: RunStage?,
     val processingParameters: String,
     val errorMessage: String?,
+    val serverNumber: Long? = null,
+    val serverCreatedAt: Long? = null,
 )
 
 @Entity(

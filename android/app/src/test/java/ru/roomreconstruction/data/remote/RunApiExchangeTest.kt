@@ -46,6 +46,10 @@ class RunApiExchangeTest {
             }
             val receipt = start()
             assertTrue(receipt.contains(run))
+            val number = checkNotNull(Regex("\\\"runNumber\\\":(\\d+)").find(receipt)).groupValues[1]
+            val history = api.history(project).checked().use { it.string() }
+            assertTrue(history.contains(run))
+            assertTrue(history.contains("\"runNumber\":$number"))
             api.setIncluded(project, ids.last(), false).checked().close()
             assertEquals(receipt, start())
             val foreign = api.status(run, UUID.randomUUID().toString())
@@ -62,6 +66,9 @@ class RunApiExchangeTest {
                         val bytes = model.checked().use { it.bytes() }
                         assertEquals("glTF", bytes.decodeToString(0, 4))
                         assertTrue(state.contains(digest(bytes)))
+                        val completed = api.history(project).checked().use { it.string() }
+                        assertTrue(completed.contains("\"latestModelRunId\":\"$run\""))
+                        assertTrue(completed.contains("\"runNumber\":$number"))
                         break
                     }
                     delay(2_000)

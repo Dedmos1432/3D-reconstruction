@@ -328,7 +328,10 @@ private fun ProjectDetailsRow.toDomain() = ProjectDetails(
     project = project.toDomain(),
     photos = photos.map { Photo(it.id, it.width, it.height, it.orientation) },
     latestRun = latestRun?.let {
-        ReconstructionRun(it.id, it.createdAt, it.status, it.currentStage, it.processingParameters, it.errorMessage)
+        ReconstructionRun(
+            it.id, it.serverCreatedAt?.div(1_000_000) ?: it.createdAt, it.status,
+            it.currentStage, it.processingParameters, it.errorMessage, it.serverNumber,
+        )
     },
     latestModel = latestModel?.let { ReconstructionModel(it.id, it.runId) },
 )

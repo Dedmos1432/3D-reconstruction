@@ -52,7 +52,7 @@ internal interface ProjectDao {
         SELECT p.*,
             (SELECT COUNT(*) FROM included_photos WHERE projectId = p.id) AS photoCount,
             (SELECT status FROM reconstruction_runs WHERE projectId = p.id
-                ORDER BY createdAt DESC, id DESC LIMIT 1) AS lastStatus
+                ORDER BY COALESCE(serverCreatedAt, createdAt * 1000000) DESC, serverNumber DESC, id DESC LIMIT 1) AS lastStatus
         FROM projects p ORDER BY p.name, p.id
         """,
     )
@@ -64,18 +64,19 @@ internal interface ProjectDao {
         SELECT p.*, r.id AS run_id, r.projectId AS run_projectId, r.createdAt AS run_createdAt,
             r.status AS run_status, r.currentStage AS run_currentStage,
             r.processingParameters AS run_processingParameters, r.errorMessage AS run_errorMessage,
+            r.serverNumber AS run_serverNumber, r.serverCreatedAt AS run_serverCreatedAt,
             m.id AS model_id, m.runId AS model_runId, m.filePath AS model_filePath,
             m.sha256 AS model_sha256
         FROM projects p
         LEFT JOIN reconstruction_runs r ON r.id = (
             SELECT id FROM reconstruction_runs WHERE projectId = p.id
-            ORDER BY createdAt DESC, id DESC LIMIT 1
+            ORDER BY COALESCE(serverCreatedAt, createdAt * 1000000) DESC, serverNumber DESC, id DESC LIMIT 1
         )
         LEFT JOIN reconstruction_models m ON m.runId = (
             SELECT s.id FROM reconstruction_runs s
             JOIN reconstruction_models result ON result.runId = s.id
             WHERE s.projectId = p.id AND s.status = 'READY'
-            ORDER BY s.createdAt DESC, s.id DESC LIMIT 1
+            ORDER BY COALESCE(s.serverCreatedAt, s.createdAt * 1000000) DESC, s.serverNumber DESC, s.id DESC LIMIT 1
         )
         WHERE p.id = :projectId
         """,

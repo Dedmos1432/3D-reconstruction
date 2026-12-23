@@ -3,6 +3,12 @@ package ru.roomreconstruction.data
 import androidx.room.Room
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
+import java.io.IOException
+import okhttp3.ResponseBody
+import okhttp3.ResponseBody.Companion.toResponseBody
+import retrofit2.Response
+import org.json.JSONObject
+import ru.roomreconstruction.data.remote.ReconstructionApi
 import java.util.UUID
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -88,6 +94,70 @@ class RunStoreTest {
         assertEquals(id, history.single { it.hasModel }.run.id)
         assertTrue(history.single { it.hasModel }.photos.all { it.used == true })
         assertEquals("Нет связей", history.single { !it.hasModel }.run.errorMessage)
+    }
+
+    @Test
+    fun manualRefreshRetainsConfirmedStateOnNetworkFailure() = runBlocking {
+        val run = store.create("p").id
+        var calls = 0
+        val api = object : ReconstructionApi by ReconstructionApi.create() {
+            override suspend fun status(id: String, project: String): Response<ResponseBody> {
+                assertEquals(run, id)
+                assertEquals("p", project)
+                calls++
+                if (calls == 2) throw IOException("Нет связи")
+                val stage = if (calls == 1) "SFM" else "MESH_GENERATION"
+                return Response.success(JSONObject().apply {
+                    put("runId", run)
+                    put("projectId", project)
+                    put("runNumber", if (calls == 4) 43 else 42)
+                    put("createdAt", 123456789)
+                    put("photoIds", org.json.JSONArray(listOf("a", "b", "c")))
+                    put("status", "PROCESSING")
+                    put("currentStage", stage)
+                    if (calls > 1) put("stageDetail", "MESH_VERIFICATION")
+                    put("usedPhotoIds", org.json.JSONArray())
+                    put("unusedPhotos", org.json.JSONArray())
+                }.toString().toResponseBody())
+            }
+        }
+        val coordinator = ReconstructionCoordinator(context, store, api)
+        coordinator.refresh("p", run)
+        assertEquals(RunStage.SFM, store.active("p", run)?.currentStage)
+        coordinator.refresh("p", run)
+        assertEquals(RunStatus.PROCESSING, store.active("p", run)?.status)
+        assertEquals(RunStage.SFM, store.active("p", run)?.currentStage)
+        assertNotNull(store.active("p", run)?.errorMessage)
+        coordinator.refresh("p", run)
+        assertEquals(RunStage.MESH_VERIFICATION, store.active("p", run)?.currentStage)
+        assertNull(store.active("p", run)?.errorMessage)
+        assertEquals(42L, store.active("p", run)?.serverNumber)
+        assertEquals(3, calls)
+        assertEquals(1, dao.pending().size)
+        assertNull(dao.model(run))
+        coordinator.refresh("p", run)
+        assertEquals(RunStatus.ERROR, dao.find("p", run)?.status)
+        assertEquals(42L, dao.find("p", run)?.serverNumber)
+        assertNull(dao.model(run))
+    }
+
+    @Test
+    fun serverCreationOrderAndNumberChooseLatestModel() = runBlocking {
+        val first = store.create("p").id
+        val second = store.create("p").id
+        assertEquals(1, store.recordServerIdentity("p", first, 10, 123456789))
+        assertEquals(1, store.recordServerIdentity("p", second, 11, 123456789))
+        assertEquals(0, store.recordServerIdentity("q", first, 15, 123456789))
+        assertEquals(0, store.recordServerIdentity("p", first, 15, 123456789))
+        for (run in listOf(second, first)) {
+            store.advance("p", run, RunStage.SAVING)
+            assertTrue(dao.finish("p", run, report, null, "models/$run.glb"))
+        }
+        assertEquals(second, repository.observeDetails("p").first()?.latestModel?.runId)
+        assertEquals(listOf(second, first), dao.history("p").first().map { it.run.id })
+        val later = store.create("p").id
+        store.fail("p", later, "Нет общих деталей")
+        assertEquals(second, repository.observeDetails("p").first()?.latestModel?.runId)
     }
 
     @Test

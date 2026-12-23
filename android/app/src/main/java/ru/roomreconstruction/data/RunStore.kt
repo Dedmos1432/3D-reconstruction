@@ -32,6 +32,9 @@ internal class RunStore @Inject constructor(
 
     suspend fun pending() = dao.pending()
 
+    suspend fun recordServerIdentity(project: String, run: String, number: Long, createdAt: Long) =
+        dao.recordServerIdentity(project, run, number, createdAt)
+
     suspend fun active(project: String, run: String) = dao.find(project, run)?.takeIf {
         it.status == RunStatus.QUEUED || it.status == RunStatus.PROCESSING
     }

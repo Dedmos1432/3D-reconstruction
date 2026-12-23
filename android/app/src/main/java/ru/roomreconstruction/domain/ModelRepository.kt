@@ -1,5 +1,6 @@
 package ru.roomreconstruction.domain
 
+import java.nio.ByteBuffer
 import java.nio.FloatBuffer
 import java.nio.IntBuffer
 import kotlinx.coroutines.flow.Flow
@@ -26,10 +27,17 @@ internal class ModelScene(
     val checksum: String,
 )
 
+internal class OpenedModel(
+    val projectId: String,
+    val runId: String,
+    val scene: ModelScene,
+    val bytes: ByteBuffer,
+)
+
 internal class MissingModel : Exception()
 
 internal interface ModelRepository {
     fun history(project: String): Flow<List<HistoryEntry>>
-    suspend fun open(project: String, run: String): ModelScene
-    suspend fun export(project: String, run: String, checksum: String, destination: String)
+    suspend fun open(project: String, run: String): OpenedModel
+    suspend fun export(model: OpenedModel, destination: String)
 }

@@ -26,7 +26,8 @@ internal abstract class RunDao {
     @Query(
         """SELECT r.*, m.id AS modelId FROM reconstruction_runs r
            LEFT JOIN reconstruction_models m ON r.id = m.runId AND r.status = 'READY'
-           WHERE r.projectId = :project ORDER BY r.createdAt DESC, r.id DESC""",
+           WHERE r.projectId = :project
+           ORDER BY COALESCE(r.serverCreatedAt, r.createdAt * 1000000) DESC, r.serverNumber DESC, r.id DESC""",
     )
     abstract fun history(project: String): Flow<List<RunHistoryRow>>
 
@@ -35,6 +36,12 @@ internal abstract class RunDao {
            WHERE r.projectId = :project AND r.id = :run AND r.status = 'READY'""",
     )
     abstract suspend fun registered(project: String, run: String): ReconstructionModelEntity?
+
+    @Query("""UPDATE reconstruction_runs SET serverNumber=:number, serverCreatedAt=:createdAt
+        WHERE projectId=:project AND id=:run AND
+        (serverNumber IS NULL OR serverNumber=:number) AND
+        (serverCreatedAt IS NULL OR serverCreatedAt=:createdAt)""")
+    abstract suspend fun recordServerIdentity(project: String, run: String, number: Long, createdAt: Long): Int
 
     @Query("SELECT * FROM reconstruction_runs WHERE status IN ('QUEUED','PROCESSING')")
     abstract suspend fun pending(): List<ReconstructionRunEntity>
@@ -118,7 +125,7 @@ internal abstract class RunDao {
         })
         updateRun(run.copy(
             status = if (error == null) RunStatus.READY else RunStatus.ERROR,
-            currentStage = null,
+            currentStage = run.currentStage,
             errorMessage = error,
         ))
         return true
