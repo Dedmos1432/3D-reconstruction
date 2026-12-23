@@ -11,6 +11,7 @@ import org.json.JSONObject
 import retrofit2.Response
 import retrofit2.Retrofit
 import retrofit2.http.Body
+import retrofit2.http.DELETE
 import retrofit2.http.Field
 import retrofit2.http.FormUrlEncoded
 import retrofit2.http.GET
@@ -25,6 +26,9 @@ import ru.roomreconstruction.domain.RunStage
 import ru.roomreconstruction.domain.RunStatus
 
 internal interface ReconstructionApi {
+    @DELETE("api/projects/{project}")
+    suspend fun deleteProject(@Path("project") project: String): Response<ResponseBody>
+
     @PUT("api/projects/{project}")
     @FormUrlEncoded
     suspend fun createProject(@Path("project") project: String, @Field("name") name: String): Response<ResponseBody>

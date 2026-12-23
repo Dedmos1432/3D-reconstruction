@@ -15,6 +15,11 @@ import ru.roomreconstruction.domain.Project
 
 /** Один запрос на снимок. Серверный ответ относится ровно к текущей позиции выбора. */
 internal class ProjectRemote @Inject constructor(private val api: ReconstructionApi) {
+    suspend fun delete(project: String) {
+        val json = api.deleteProject(project).checked().use { JSONObject(it.string()) }
+        check(json.getString("projectId") == project && !json.getBoolean("cleanupPending"))
+    }
+
     suspend fun ensure(project: Project): Set<String> {
         val response = api.createProject(project.id, project.name)
         if (response.code() == 404) {

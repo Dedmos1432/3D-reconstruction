@@ -93,7 +93,7 @@ class ProjectStorageTest {
         }
         open()
         assertEquals(Project("legacy", "Мастерская"), repository.observeProjects().first().single().project)
-        assertEquals(4, sql.version)
+        assertEquals(5, sql.version)
         photo("first", "legacy")
         assertEquals(1, repository.observeDetails("legacy").first()!!.photos.size)
     }
@@ -202,6 +202,33 @@ class ProjectStorageTest {
         assertEquals("b", repository.observeDetails("b").first()!!.latestModel?.id)
         assertTrue(exported.isFile)
         rejects { model("late", "a") }
+    }
+
+    @Test
+    fun cleanupFailureSurvivesRestartAndDoesNotFollowLink() = runBlocking {
+        repository.create(Project("a", "Комната"))
+        repository.create(Project("b", "Комната"))
+        val other = files.directory("b")
+        val original = File(other, "photos/keep.jpg").apply { writeText("Снимок") }
+        val dir = files.directory("a")
+        val moved = File(root, "moved")
+        assertTrue(dir.renameTo(moved))
+        Os.symlink(other.path, dir.path)
+        try {
+            assertTrue(runCatching { repository.delete("a") }.exceptionOrNull() is
+                ru.roomreconstruction.domain.CleanupPendingException)
+            db.close()
+            open()
+            assertFalse(db.projectDao().exists("a"))
+            assertEquals("a", db.projectDao().deletions().single().projectId)
+        } finally {
+            assertTrue(dir.delete())
+            assertTrue(moved.renameTo(dir))
+        }
+        repository.cleanProject("a")
+        assertTrue(db.projectDao().deletions().isEmpty())
+        assertFalse(dir.exists())
+        assertEquals("Снимок", original.readText())
     }
 
     @Test

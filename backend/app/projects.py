@@ -47,6 +47,12 @@ class ProjectStore:
         self.path = self.root / "projects.sqlite3"
         with closing(sqlite3.connect(self.path)) as db:
             db.executescript("""
+                CREATE TABLE IF NOT EXISTS deleted_projects (client_id TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS deleted_runs (client_id TEXT PRIMARY KEY COLLATE NOCASE);
+                CREATE TABLE IF NOT EXISTS cleanup (
+                    project TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL,
+                    PRIMARY KEY(project,kind,name)
+                );
                 CREATE TABLE IF NOT EXISTS projects (
                     id INTEGER PRIMARY KEY,
                     client_id TEXT NOT NULL UNIQUE,
@@ -81,6 +87,12 @@ class ProjectStore:
         check_id(key)
         with self.transaction() as db:
             # Проверка свободного места в серии и включение выполняются под одной блокировкой.
+            if db.execute(
+                "SELECT 1 FROM deleted_projects WHERE client_id=?", (key,)
+            ).fetchone():
+                raise JobError(
+                    410, "deleted", "Проект удалён.", "Создайте новый проект."
+                )
             if name is not None:
                 db.execute(
                     "INSERT INTO projects(client_id,name) VALUES (?,?) "

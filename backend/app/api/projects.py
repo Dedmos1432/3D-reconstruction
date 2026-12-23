@@ -21,6 +21,12 @@ def storage_error():
     )
 
 
+@router.delete("/{project_id}")
+def delete(request: Request, project_id: str):
+    complete = request.app.state.jobs.delete_project(project_id)
+    return {"projectId": project_id, "cleanupPending": not complete}
+
+
 @router.put("/{project_id}")
 def create(request: Request, project_id: str, name: Annotated[str, Form()]):
     try:

@@ -3,6 +3,8 @@ package ru.roomreconstruction.data.local
 import androidx.room.Dao
 import androidx.room.DatabaseView
 import androidx.room.Embedded
+import androidx.room.Entity
+import androidx.room.PrimaryKey
 import androidx.room.Insert
 import androidx.room.Query
 import androidx.room.Relation
@@ -36,8 +38,32 @@ internal data class ProjectDetailsRow(
     @Embedded(prefix = "model_") val latestModel: ReconstructionModelEntity?,
 )
 
+@Entity(tableName = "pending_deletions")
+internal data class PendingDeletion(@PrimaryKey val projectId: String, val runIds: String)
+
 @Dao
 internal interface ProjectDao {
+    @Query("SELECT id FROM reconstruction_runs WHERE projectId = :projectId")
+    suspend fun runsForDeletion(projectId: String): List<String>
+
+    @Insert
+    suspend fun queueDeletion(entry: PendingDeletion)
+
+    @Transaction
+    suspend fun retire(projectId: String) {
+        queueDeletion(PendingDeletion(projectId, runsForDeletion(projectId).joinToString(",")))
+        check(delete(projectId) == 1)
+    }
+
+    @Query("SELECT * FROM pending_deletions")
+    suspend fun deletions(): List<PendingDeletion>
+
+    @Query("SELECT * FROM pending_deletions WHERE projectId = :projectId")
+    suspend fun deletion(projectId: String): PendingDeletion?
+
+    @Query("DELETE FROM pending_deletions WHERE projectId = :projectId")
+    suspend fun finishDeletion(projectId: String)
+
     @Insert
     suspend fun insert(project: ProjectEntity)
 

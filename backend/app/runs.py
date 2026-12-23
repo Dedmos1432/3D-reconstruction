@@ -97,6 +97,15 @@ class RunStore:
             raise invalid_set()
         expected = dict(zip(ids, hashes, strict=True)) if hashes is not None else None
         with self.projects.transaction() as db:
+            if db.execute(
+                "SELECT 1 FROM deleted_runs WHERE client_id=?", (run,)
+            ).fetchone():
+                raise conflict()
+            if db.execute(
+                "SELECT 1 FROM runs WHERE client_id=? COLLATE NOCASE AND client_id!=?",
+                (run, run),
+            ).fetchone():
+                raise conflict()
             old = db.execute("SELECT * FROM runs WHERE client_id=?", (run,)).fetchone()
             if old:
                 frames = _frames(db, old["id"])
@@ -414,7 +423,7 @@ class RunStore:
         check_id(run)
         with self.projects.transaction(write=False) as db:
             row = _run(db, run, project)
-            if external and project is None and not row["legacy"]:
+            if external and project is None:
                 raise missing_run()
             frames = _frames(db, row["id"])
             model = db.execute(

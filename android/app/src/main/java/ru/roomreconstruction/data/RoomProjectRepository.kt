@@ -50,6 +50,7 @@ internal class RoomProjectRepository @Inject constructor(
     private val dao: ProjectDao,
     private val files: ProjectFiles,
     private val remote: ProjectRemote? = null,
+    private val scheduler: DeletionScheduler? = null,
 ) : ProjectRepository, PhotoRepository {
     private val writes = Mutex()
     private var recovered = false
@@ -87,6 +88,7 @@ internal class RoomProjectRepository @Inject constructor(
         writes.withLock {
             recoverIfNeeded()
             withContext(NonCancellable) {
+                check(dao.deletion(project.id) == null)
                 files.create(project.id)
                 try {
                     dao.insert(ProjectEntity(project.id, project.name.trim()))
@@ -254,30 +256,38 @@ internal class RoomProjectRepository @Inject constructor(
         }
     }
 
-    override suspend fun delete(projectId: String) = withContext(Dispatchers.IO) {
-        writes.withLock {
-            recoverIfNeeded()
-            withContext(NonCancellable) {
-                check(dao.exists(projectId))
-                // После прерывания процесса наличие строки определяет, вернуть папку или очистить.
-                val pending = files.stageDeletion(projectId)
-                try {
-                    check(dao.delete(projectId) == 1)
-                } catch (error: Exception) {
-                    recovered = false
-                    if (pending != null) files.restore(projectId, pending)
-                    throw error
-                }
-                if (pending != null) {
-                    try {
-                        files.remove(pending)
-                    } catch (error: Exception) {
-                        recovered = false
-                        throw CleanupPendingException(error)
-                    }
-                }
+    override suspend fun delete(projectId: String) = withContext(Dispatchers.IO + NonCancellable) {
+        withProjectWrite { dao.retire(projectId) }
+        try {
+            cleanProject(projectId)
+        } catch (error: Exception) {
+            // Даже при отказе WorkManager запись Room останется до следующего старта.
+            runCatching { scheduler?.schedule(projectId) }
+            throw CleanupPendingException(error)
+        }
+    }
+
+    suspend fun resumeDeletions() {
+        for (entry in dao.deletions()) scheduler?.schedule(entry.projectId)
+    }
+
+    suspend fun cleanProject(projectId: String) = withContext(Dispatchers.IO) {
+        val entry = dao.deletion(projectId) ?: return@withContext
+        val cancellations = entry.runIds.split(',').filter(String::isNotEmpty).map {
+            runCatching { scheduler?.cancel(it) }
+        }
+        val local = runCatching {
+            withProjectWrite {
+                check(!dao.exists(projectId))
+                val dir = files.directory(projectId)
+                if (dir.exists()) files.remove(dir)
             }
         }
+        // Отказ одной стороны не препятствует очистке другой.
+        remote?.delete(projectId)
+        local.getOrThrow()
+        cancellations.forEach { it.getOrThrow() }
+        dao.finishDeletion(projectId)
     }
 }
 

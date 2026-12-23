@@ -3,6 +3,8 @@
 import json
 import logging
 import multiprocessing
+import os
+import signal as signals
 import sqlite3
 import time
 from contextlib import ExitStack
@@ -10,6 +12,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import BinaryIO
 
+from . import deletion
+from .calculation import calculate
 from .errors import JobError, check_id, conflict, invalid_set, missing_run
 from .jpeg import copy_original, read_jpeg, same_bytes
 from .reconstruction.glb import validate_glb
@@ -202,11 +206,39 @@ def recover_job(store, run):
         store.discard_unregistered(run, store.status(run)["passNumber"])
 
 
+def supervise(store, run):
+    project = store.status(run)["projectId"]
+    child = multiprocessing.get_context("spawn").Process(
+        target=calculate, args=(store.work, run)
+    )
+    child.start()
+    while child.is_alive():
+        child.join(0.25)
+        if not child.is_alive():
+            break
+        try:
+            if deletion.deleted(store, project):
+                if os.name == "nt":
+                    child.kill()
+                else:
+                    try:
+                        os.killpg(child.pid, signals.SIGKILL)
+                    except ProcessLookupError:
+                        child.kill()  # Ещё не успел вызвать setsid.
+                child.join()
+                break
+            deletion.clean(store, active=project)
+        except (sqlite3.Error, OSError):
+            logger.exception("Не удалось проверить очередь удаления")
+    child.close()
+
+
 def serve(work, stop, signal):
     store = RunStore(work, initialize=False)
     while not stop.is_set():
         signal.clear()
         try:
+            deletion.clean(store)
             # Единственный worker. Здесь нет ещё выполняющегося расчёта.
             for pending in store.processing():
                 recover_job(store, pending)
@@ -214,7 +246,9 @@ def serve(work, stop, signal):
             if run is None:
                 signal.wait(1)
             else:
-                execute_job(store, run)
+                supervise(store, run)
+        except JobError:
+            continue  # Проект удалён после выбора задания.
         except (OSError, sqlite3.Error):
             logger.exception("Не удалось обновить очередь заданий")
             stop.wait(1)
@@ -258,6 +292,19 @@ class JobQueue:
             if not self.process.is_alive() or time.monotonic() >= deadline:
                 raise TimeoutError("Очередь вычислений не завершила работу.")
             time.sleep(0.1)
+
+    def delete_project(self, project):
+        deletion.retire(self.store, project)
+        self.signal.set()
+        deadline = time.monotonic() + 2
+        while deletion.pending(self.store, project):
+            if not self.process or not self.process.is_alive():
+                deletion.clean(self.store)
+                return not deletion.pending(self.store, project)
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+        return True
 
     def start_run(self, project, run, ids, config, *, hashes=None, legacy=False):
         number = self.store.enqueue(
@@ -316,11 +363,17 @@ class JobQueue:
                     or old["hashes"] != dict(zip(ids, hashes, strict=True))
                 ):
                     raise conflict()
+                if deletion.deleted(self.store, project):
+                    raise missing_run()
                 return
             projects = self.store.projects
             with projects.transaction(write=False) as db:
+                if db.execute(
+                    "SELECT 1 FROM deleted_runs WHERE client_id=?", (run,)
+                ).fetchone():
+                    raise conflict()
                 existing = db.execute(
-                    "SELECT 1 FROM runs WHERE client_id=?", (run,)
+                    "SELECT 1 FROM runs WHERE client_id=? COLLATE NOCASE", (run,)
                 ).fetchone()
                 owner = db.execute(
                     "SELECT id FROM projects WHERE client_id=?", (project,)
@@ -341,11 +394,14 @@ class JobQueue:
 
     def status(self, run, project=None, *, external=False):
         check_id(run)
+        if external and project is None:
+            raise missing_run()
         old = self.root / run / "status.json"
         if old.is_file():
             data = read_json(old)
             if (
-                data["runId"] != run
+                deletion.deleted(self.store, data["projectId"])
+                or data["runId"] != run
                 or project is not None
                 and project != data["projectId"]
             ):
@@ -363,6 +419,8 @@ class JobQueue:
         # Старые завершённые каталоги доступны без переноса и перезаписи.
         for path in self.root.glob("*/status.json"):
             state = read_json(path)
+            if deletion.deleted(self.store, state["projectId"]):
+                continue
             if state["status"] in ("READY", "ERROR"):
                 continue
             folder = path.parent

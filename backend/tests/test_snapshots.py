@@ -356,6 +356,114 @@ class SnapshotTests(IsolatedAsyncioTestCase):
             db.execute("UPDATE runs SET status='QUEUED',error=NULL,stage=NULL")
         self.assertIsNone(self.store.history("p")["latestModelRunId"])
 
+    async def test_deletion_retries_after_restart_and_blocks_late_results(self):
+        from app.jobs import finish
+
+        self.assertEqual((await self.start()).status_code, 202)
+        self.assertEqual(self.store.claim(), "r1")
+        self.assertEqual((await self.start("waiting")).status_code, 202)
+        folder = self.store.folder("r1")
+        folder.mkdir(parents=True)
+        import shutil
+
+        remove = shutil.rmtree
+
+        def blocked(path):
+            if path.name == "r1":
+                raise PermissionError
+            remove(path)
+
+        with patch("app.deletion.shutil.rmtree", side_effect=blocked):
+            response = await self.client.delete("/api/projects/p")
+        self.assertTrue(response.json()["cleanupPending"])
+        with self.projects.transaction(write=False) as db:
+            self.assertEqual(
+                [tuple(r) for r in db.execute("SELECT * FROM cleanup")],
+                [("p", "run", "r1")],
+            )
+            self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
+        self.assertIsNone(self.store.claim())
+        with self.assertRaises(JobError):
+            finish(self.store, "r1", {})
+        with self.assertRaises(JobError):
+            self.projects.create("p", "Кухня")
+        self.assertEqual((await self.start("late")).status_code, 404)
+        with self.assertRaises(JobError):
+            self.projects.include("q", "a", False)
+        restored = JobQueue(self.root)
+        restored.start()
+        try:
+            async with asyncio.timeout(30):
+                while folder.exists():
+                    await asyncio.sleep(0.05)
+        finally:
+            await asyncio.to_thread(restored.close)
+        self.assertTrue(restored.delete_project("p"))
+        self.assertFalse(folder.exists())
+        self.assertEqual(self.projects.create("q", "Кухня")["includedIds"], ["foreign"])
+        for key in "bc":
+            self.projects.add("q", key, BytesIO(jpeg(3 if key == "b" else 4)))
+        with self.assertRaises(JobError):
+            restored.start_run("q", "R1", ["foreign", "b", "c"], RunConfig())
+
+    async def test_failed_retirement_rolls_back_markers_queue_and_metadata(self):
+        self.assertEqual((await self.start()).status_code, 202)
+        with self.projects.transaction() as db:
+            db.execute("""CREATE TRIGGER block_delete BEFORE DELETE ON projects
+                          BEGIN SELECT RAISE(ABORT, 'stop'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.queue.delete_project("p")
+        with self.projects.transaction(write=False) as db:
+            for table in ("deleted_projects", "deleted_runs", "cleanup"):
+                self.assertEqual(
+                    db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0
+                )
+        self.assertEqual(self.store.status("r1", "p")["photoIds"], list("abc"))
+        self.assertEqual(self.store.claim(), "r1")
+        photos, _ = self.store.inputs("r1")
+        self.assertEqual(
+            [photo.source.read_bytes() for photo in photos], [jpeg(i) for i in range(3)]
+        )
+
+    async def test_delete_during_calculation_preserves_other_project(self):
+        for key, n in (("d", 0), ("e", 2)):
+            self.projects.add("q", key, BytesIO(jpeg(n)))
+        with self.projects.transaction(write=False) as db:
+
+            def originals(db):
+                return {
+                    r[0]: (self.projects.root / r[0]).read_bytes()
+                    for r in db.execute(
+                        "SELECT original FROM photos JOIN projects ON projects.id=photos.project_id "
+                        "WHERE projects.client_id='q'"
+                    )
+                }
+
+            before = originals(db)
+        self.assertEqual((await self.start()).status_code, 202)
+        self.assertEqual((await self.start("waiting")).status_code, 202)
+        self.queue.start()
+        try:
+            async with asyncio.timeout(60):
+                while not (self.store.folder("r1") / "diagnostics.log").exists():
+                    await asyncio.sleep(0.02)
+            self.assertEqual(self.store.status("r1")["status"], "PROCESSING")
+            for suffix in ("", "/model"):
+                url = "/api/reconstructions/r1" + suffix
+                self.assertEqual(
+                    (await self.client.get(url + "?projectId=q")).status_code, 404
+                )
+            response = await self.client.delete("/api/projects/p")
+            self.assertFalse(response.json()["cleanupPending"])
+            self.assertFalse((self.store.root / "r1").exists())
+            self.assertFalse((self.store.root / "waiting").exists())
+            self.assertEqual(self.store.count(), 0)
+            with self.projects.transaction(write=False) as db:
+                self.assertEqual(originals(db), before)
+            self.assertTrue(self.queue.process.is_alive())
+        finally:
+            await asyncio.to_thread(self.queue.close)
+
     def test_duplicate_submission_and_claim_are_atomic(self):
         def submit(_):
             return self.queue.start_run("p", "r1", list("abc"), RunConfig())

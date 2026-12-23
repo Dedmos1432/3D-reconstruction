@@ -67,7 +67,7 @@ class JobTests(IsolatedAsyncioTestCase):
             self.assertEqual((await self.post(fields)).status_code, 202)
             self.assertEqual((await self.client.get("/health")).status_code, 200)
             await asyncio.wait_for(asyncio.to_thread(self.queue.wait_idle), 300)
-            state = (await self.client.get(self.url + "/r1")).json()
+            state = (await self.client.get(self.url + "/r1?projectId=project")).json()
             self.assertEqual(state["status"], "READY", state["error"])
             self.assertGreaterEqual(len(state["usedPhotoIds"]), 3)
             self.assertIn("photo0", {item["photoId"] for item in state["unusedPhotos"]})
@@ -79,7 +79,10 @@ class JobTests(IsolatedAsyncioTestCase):
         restored.start()
         try:
             self.assertEqual((await self.post(fields)).status_code, 202)
-            self.assertEqual((await self.client.get(self.url + "/r1")).json(), state)
+            self.assertEqual(
+                (await self.client.get(self.url + "/r1?projectId=project")).json(),
+                state,
+            )
             response = await self.client.get(state["modelUrl"])
             self.assertEqual(response.headers["X-Run-Id"], "r1")
             self.assertEqual(response.content[:4], b"glTF")
@@ -133,6 +136,16 @@ class JobTests(IsolatedAsyncioTestCase):
             self.assertEqual(
                 (await self.client.get(state["modelUrl"])).content, response.content
             )
+            removed = await self.client.delete("/api/projects/project")
+            self.assertFalse(removed.json()["cleanupPending"])
+            self.assertEqual(
+                (await self.client.get(state["modelUrl"])).status_code, 404
+            )
+            with catalog.transaction(write=False) as db:
+                self.assertEqual(
+                    db.execute("SELECT COUNT(*) FROM models").fetchone()[0], 0
+                )
+                self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
         finally:
             await asyncio.to_thread(restored.close)
 
@@ -149,7 +162,9 @@ class JobTests(IsolatedAsyncioTestCase):
             with self.subTest(fields=fields[0]):
                 self.assertEqual((await self.post(fields)).status_code, 422)
         self.assertEqual(list(self.queue.root.iterdir()), [])
-        self.assertEqual((await self.client.get(self.url + "/r1")).status_code, 404)
+        self.assertEqual(
+            (await self.client.get(self.url + "/r1?projectId=project")).status_code, 404
+        )
 
     async def test_idempotency_conflict_capacity_and_disk_recovery(self):
         for _ in range(2):
@@ -157,30 +172,46 @@ class JobTests(IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 202, response.text)
             self.assertEqual(response.json()["runId"], "r1")
         self.assertEqual(self.queue.store.count(queued_only=True), 1)
+        for suffix in ("", "/model"):
+            self.assertEqual(
+                (await self.client.get(self.url + "/r1" + suffix)).status_code, 404
+            )
         self.assertEqual((await self.post(form(project="another"))).status_code, 409)
         self.assertEqual((await self.post(form(levels=(5, 6, 7)))).status_code, 409)
         self.assertEqual((await self.post(form("r2"))).status_code, 429)
         self.assertEqual(
-            (await self.client.get(self.url + "/r1")).json()["status"], "QUEUED"
+            (await self.client.get(self.url + "/r1?projectId=project")).json()[
+                "status"
+            ],
+            "QUEUED",
         )
         self.assertEqual(
-            (await self.client.get(self.url + "/r1/model")).status_code, 409
+            (
+                await self.client.get(self.url + "/r1/model?projectId=project")
+            ).status_code,
+            409,
         )
         recovered = JobQueue(self.root)
         app.state.jobs = recovered
         recovered.start()
         try:
             await asyncio.wait_for(asyncio.to_thread(recovered.wait_idle), 60)
-            state = (await self.client.get(self.url + "/r1")).json()
+            state = (await self.client.get(self.url + "/r1?projectId=project")).json()
             self.assertEqual(state["status"], "ERROR")
             self.assertEqual(state["error"]["code"], "insufficient_connectivity")
             self.assertEqual(
                 {p["photoId"] for p in state["unusedPhotos"]}, set(state["photoIds"])
             )
             self.assertEqual((await self.post(form())).status_code, 202)
-            self.assertEqual((await self.client.get(self.url + "/r1")).json(), state)
             self.assertEqual(
-                (await self.client.get(self.url + "/r1/model")).status_code, 409
+                (await self.client.get(self.url + "/r1?projectId=project")).json(),
+                state,
+            )
+            self.assertEqual(
+                (
+                    await self.client.get(self.url + "/r1/model?projectId=project")
+                ).status_code,
+                409,
             )
         finally:
             await asyncio.to_thread(recovered.close)
@@ -190,7 +221,7 @@ class JobTests(IsolatedAsyncioTestCase):
         store = self.queue.store
         self.assertEqual(store.claim(), "r1")
         store.checkpoint("r1", 1, "MESH_VERIFICATION")
-        progress = (await self.client.get(self.url + "/r1")).json()
+        progress = (await self.client.get(self.url + "/r1?projectId=project")).json()
         self.assertEqual(progress["currentStage"], "MESH_GENERATION")
         self.assertEqual(progress["stageDetail"], "MESH_VERIFICATION")
         registered = ["p000001", "p000002", "p000003"]
@@ -201,7 +232,7 @@ class JobTests(IsolatedAsyncioTestCase):
         result.update(passNumber=1, registered=registered)
         finish(store, "r1", result)
         app.state.jobs = JobQueue(self.root)
-        state = (await self.client.get(self.url + "/r1")).json()
+        state = (await self.client.get(self.url + "/r1?projectId=project")).json()
         self.assertEqual(state["status"], "ERROR")
         self.assertEqual(state["currentStage"], "MESH_GENERATION")
         self.assertEqual(state["error"]["code"], "mesh_verification_failed")
@@ -213,7 +244,10 @@ class JobTests(IsolatedAsyncioTestCase):
         self.assertIsNone(state["modelId"])
         self.assertIsNone(state["modelUrl"])
         self.assertEqual(
-            (await self.client.get(self.url + "/r1/model")).status_code, 409
+            (
+                await self.client.get(self.url + "/r1/model?projectId=project")
+            ).status_code,
+            409,
         )
 
     async def test_interrupted_worker_never_publishes_partial_model(self):
@@ -232,5 +266,8 @@ class JobTests(IsolatedAsyncioTestCase):
             compute.assert_not_called()
         self.assertEqual(recovered.status("r1")["error"]["code"], "interrupted")
         self.assertEqual(
-            (await self.client.get(self.url + "/r1/model")).status_code, 409
+            (
+                await self.client.get(self.url + "/r1/model?projectId=project")
+            ).status_code,
+            409,
         )

@@ -69,6 +69,11 @@ class RunApiExchangeTest {
                         val completed = api.history(project).checked().use { it.string() }
                         assertTrue(completed.contains("\"latestModelRunId\":\"$run\""))
                         assertTrue(completed.contains("\"runNumber\":$number"))
+                        val removal = api.deleteProject(project).checked().use { it.string() }
+                        assertTrue(removal.contains("\"cleanupPending\":false"))
+                        val removed = api.model(run, project)
+                        removed.errorBody()?.close()
+                        assertEquals(404, removed.code())
                         break
                     }
                     delay(2_000)
