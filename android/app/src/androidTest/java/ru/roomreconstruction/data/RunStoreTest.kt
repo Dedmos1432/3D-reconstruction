@@ -9,6 +9,8 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import retrofit2.Response
 import org.json.JSONObject
 import ru.roomreconstruction.data.remote.ReconstructionApi
+import ru.roomreconstruction.data.remote.RemoteFailure
+import ru.roomreconstruction.data.remote.checked
 import java.util.UUID
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -94,6 +96,17 @@ class RunStoreTest {
         assertEquals(id, history.single { it.hasModel }.run.id)
         assertTrue(history.single { it.hasModel }.photos.all { it.used == true })
         assertEquals("Нет связей", history.single { !it.hasModel }.run.errorMessage)
+    }
+
+    @Test
+    fun permanentModelFailureDoesNotRetryLikeNetworkLoss() {
+        fun failure(code: String, http: Int): Throwable? {
+            val json = """{"error":{"code":"$code","message":"Ошибка чтения.","action":"Проверьте файл."}}"""
+            return runCatching { Response.error<ResponseBody>(http, json.toResponseBody()).checked() }.exceptionOrNull()
+        }
+        assertTrue(failure("damaged_model", 500) is RemoteFailure)
+        assertTrue(failure("missing_model", 500) is RemoteFailure)
+        assertTrue(failure("storage_error", 503) is IOException)
     }
 
     @Test

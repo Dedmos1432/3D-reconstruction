@@ -62,6 +62,38 @@ class ProjectTests(IsolatedAsyncioTestCase):
         )
         return results
 
+    async def test_thumbnail_write_failure_is_local_to_one_item(self):
+        original = Image.Image.save
+        inputs = [jpeg(i) for i in range(3)]
+        attempts = []
+
+        def save(image, target, *args, **kwargs):
+            if isinstance(target, Path) and target.name == "thumb.jpg":
+                attempts.append(target)
+                if len(attempts) == 2:
+                    target.write_bytes(b"partial")
+                    raise OSError(28, "Нет места")
+            return original(image, target, *args, **kwargs)
+
+        with patch.object(Image.Image, "save", save):
+            results = await self.batch(*inputs)
+        self.assertEqual(
+            [item["result"] for item in results], ["added", "storage_error", "added"]
+        )
+        self.assertIn("место", results[1]["message"])
+        rows = self.db.execute("SELECT * FROM photos ORDER BY id").fetchall()
+        self.assertEqual(
+            [row["client_id"] for row in rows], [results[i]["photoId"] for i in (0, 2)]
+        )
+        for row, i in zip(rows, (0, 2), strict=True):
+            self.assertEqual(
+                (self.store.root / row["original"]).read_bytes(), inputs[i]
+            )
+            with Image.open(self.store.root / row["thumbnail"]) as thumbnail:
+                thumbnail.load()
+        self.assertEqual(len(list(self.store.root.glob("*.jpg"))), 4)
+        self.assertFalse(any(p.is_dir() for p in self.store.root.iterdir()))
+
     async def test_project_names_and_retry(self):
         for name in (" ", "я" * 101, "а\n", "\tдом", "X\x00", "a\u2028b", "a\x85b"):
             response = await self.client.put("/api/projects/b", data={"name": name})

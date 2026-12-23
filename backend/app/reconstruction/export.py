@@ -1,5 +1,8 @@
 """Перенос материалов и текстурных координат OpenMVS из OBJ в glTF 2.0."""
 
+import errno
+import os
+import shutil
 from math import ceil, sqrt
 from pathlib import Path
 
@@ -120,4 +123,10 @@ def pack_obj(obj: Path, target: Path, camera: dict, stats: dict) -> None:
     stats.update(textured_faces=total, world_to_gltf=transform.tolist())
     data = trimesh.exchange.gltf.export_glb(scene, include_normals=False)
     check_size(len(data))
-    target.write_bytes(data)
+    if shutil.disk_usage(target.parent).free < len(data):
+        raise OSError(errno.ENOSPC, "Недостаточно места для модели.")
+    with target.open("wb") as output:
+        if output.write(data) != len(data):
+            raise OSError("Неполная запись модели.")
+        output.flush()
+        os.fsync(output.fileno())

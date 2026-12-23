@@ -237,6 +237,22 @@ class GlbTests(TestCase):
             pack_obj(self.obj, self.root / "output", self.camera, {})
         self.assertEqual(error.exception.error["code"], "no_textured_faces")
 
+    def test_no_space_before_publication_keeps_previous_model(self):
+        folder = self.root / "mvs"
+        folder.mkdir()
+        self.obj.rename(folder / "textured.obj")
+        for name in ("test.png", "test.mtl"):
+            (self.root / name).rename(folder / name)
+        with patch("app.reconstruction.export.shutil.disk_usage") as disk:
+            disk.return_value.free = 0
+            with self.assertRaises(PipelineError) as error:
+                save_model(Workspace(self.root), {"cameras": [self.camera]}, {})
+        self.assertEqual(error.exception.error["code"], "storage_error")
+        self.assertEqual((self.root / "stage.txt").read_text(), "packaging")
+        self.assertFalse((self.root / "model.pending").exists())
+        self.assertFalse((self.root / "model.glb").exists())
+        self.assertEqual(self.model.read_bytes(), self.data)
+
     def test_bad_package_does_not_publish_model(self):
         prefix = "app.reconstruction.full."
 

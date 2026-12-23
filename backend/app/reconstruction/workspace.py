@@ -53,9 +53,9 @@ class Workspace:
                 raise ValueError("Неверный каталог прохода.")
 
     def stage(self, name):
-        (self.root / "stage.txt").write_text(name, encoding="ascii")
         if self.store:
             self.store.checkpoint(self.run, self.pass_no, STAGES[name])
+        (self.root / "stage.txt").write_text(name, encoding="ascii")
 
     def publish(self, kind, data):
         data.update(runId=self.run, passNumber=self.pass_no)

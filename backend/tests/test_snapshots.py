@@ -406,6 +406,87 @@ class SnapshotTests(IsolatedAsyncioTestCase):
         with self.assertRaises(JobError):
             restored.start_run("q", "R1", ["foreign", "b", "c"], RunConfig())
 
+    async def test_damaged_report_at_restart_does_not_block_queue(self):
+        await self.start()
+        self.assertEqual(self.store.claim(), "r1")
+        folder = self.store.folder("r1")
+        folder.mkdir(parents=True)
+        self.store.checkpoint("r1", 1, "SAVING")
+        (folder / "result.json").write_bytes(b'{"runId":')
+        (folder / "model.pending").write_bytes(b"incomplete")
+        self.queue.start()
+        try:
+            state = (
+                await self.client.get("/api/reconstructions/r1?projectId=p")
+            ).json()
+            self.assertEqual(state["status"], "ERROR")
+            self.assertEqual(state["currentStage"], "SAVING")
+            self.assertEqual(state["error"]["code"], "invalid_report")
+            self.assertEqual(self.store.processing(), [])
+            self.assertFalse((folder / "model.pending").exists())
+            self.assertEqual(
+                (
+                    await self.client.get("/api/reconstructions/r1/model?projectId=p")
+                ).status_code,
+                409,
+            )
+            with self.projects.transaction(write=False) as db:
+                self.assertEqual(
+                    db.execute("SELECT count(*) FROM models").fetchone()[0], 0
+                )
+                self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
+        finally:
+            await asyncio.to_thread(self.queue.close)
+
+    async def test_crashed_queue_restarts_and_releases_next_job(self):
+        await self.start()
+        await self.start("next")
+        self.queue.start()
+        try:
+            async with asyncio.timeout(60):
+                while not (self.store.folder("r1") / "diagnostics.log").exists():
+                    await asyncio.sleep(0.02)
+            old = self.queue.process
+            old.kill()
+            await asyncio.to_thread(self.queue.wait_idle, 60)
+            self.assertNotEqual(old.pid, self.queue.process.pid)
+            state = (
+                await self.client.get("/api/reconstructions/r1?projectId=p")
+            ).json()
+            self.assertEqual(state["status"], "ERROR")
+            self.assertEqual(state["error"]["code"], "interrupted")
+            self.assertEqual(state["currentStage"], "MATCHING")
+            self.assertEqual(len(state["unusedPhotos"]), 3)
+            self.assertFalse((self.store.folder("r1") / "model.glb").exists())
+            self.assertEqual(
+                self.store.status("next")["error"]["code"], "insufficient_connectivity"
+            )
+            self.assertEqual(len(self.store.history("p")["runs"]), 2)
+        finally:
+            await asyncio.to_thread(self.queue.close)
+
+    async def test_no_space_during_preparation_records_specific_frame(self):
+        from app.jobs import execute_job
+
+        await self.start()
+        self.assertEqual(self.store.claim(), "r1")
+        save = Image.Image.save
+
+        def write(image, target, *args, **kwargs):
+            if Path(target).name == "p000002.png":
+                raise OSError(28, "Нет места")
+            return save(image, target, *args, **kwargs)
+
+        with patch.object(Image.Image, "save", write):
+            execute_job(self.store, "r1")
+        state = (await self.client.get("/api/reconstructions/r1?projectId=p")).json()
+        self.assertEqual(state["currentStage"], "PREPARATION")
+        self.assertEqual(state["error"]["code"], "storage_error")
+        self.assertEqual(state["error"]["details"]["photoId"], "b")
+        self.assertIsNone(state["modelId"])
+        self.assertFalse((self.store.folder("r1") / "model.glb").exists())
+        self.assertEqual(len(self.projects.create("p", "Кухня")["includedIds"]), 3)
+
     async def test_failed_retirement_rolls_back_markers_queue_and_metadata(self):
         self.assertEqual((await self.start()).status_code, 202)
         with self.projects.transaction() as db:

@@ -6,6 +6,7 @@ import multiprocessing
 import os
 import signal as signals
 import sqlite3
+import threading
 import time
 from contextlib import ExitStack
 from pathlib import Path
@@ -13,7 +14,7 @@ from tempfile import TemporaryDirectory
 from typing import BinaryIO
 
 from . import deletion
-from .calculation import calculate
+from .calculation import bind_windows_job, calculate
 from .errors import JobError, check_id, conflict, invalid_set, missing_run
 from .jpeg import copy_original, read_jpeg, same_bytes
 from .reconstruction.glb import validate_glb
@@ -32,7 +33,7 @@ def read_json(path):
 def interrupted():
     return {
         "code": "interrupted",
-        "message": "Сервер перезапущен во время обработки.",
+        "message": "Расчёт прерван до сохранения итогового отчёта.",
         "action": "Запустите реконструкцию повторно.",
     }
 
@@ -88,6 +89,11 @@ def finish(store: RunStore, run: str, result: dict):
     reasons = {keys[p["photo_id"]]: p["reason"] for p in result.get("unregistered", [])}
     if result["status"] == "error":
         error = result["error"]
+        if not all(
+            isinstance(error[k], str) and error[k].strip()
+            for k in ("code", "message", "action")
+        ):
+            raise ValueError("Неполное описание отказа.")
         if error["code"] == "insufficient_connectivity":
             error = connectivity_error(result, keys)
         elif error.get("details", {}).get("photo_ids"):
@@ -106,6 +112,7 @@ def finish(store: RunStore, run: str, result: dict):
         unused = {
             k: reasons.get(k, error["message"]) for k in keys.values() if k not in used
         }
+        error = with_frames(store, state, error)
         store.complete(run, used=used, unused=unused, error=error)
         store.discard_unregistered(run, state["passNumber"])
         return None
@@ -154,14 +161,49 @@ def finish(store: RunStore, run: str, result: dict):
             )
         except (sqlite3.OperationalError, OSError):
             current = store.status(run, state["projectId"])
-            if current["status"] == "PROCESSING" and not attempt:
-                continue
+            if current["status"] == "PROCESSING":
+                if not attempt:
+                    continue
+                raise sqlite3.OperationalError("Не подтверждена регистрация модели.")
             if current["status"] != "READY":
                 raise
         current = store.status(run, state["projectId"])
         if current["status"] != "READY" or current["modelId"] is None:
             raise conflict()
         return current["modelId"]
+
+
+def with_frames(store, state, error):
+    # После аварии CLI состав камер может сохраниться в отчёте SfM.
+    details = error.get("details", {})
+    if "photoIds" in details or "photoId" in details:
+        return error
+    run, number = state["runId"], state["passNumber"]
+    try:
+        sparse = read_json(store.folder(run, number) / "sfm.json")
+        if sparse["runId"] != run or sparse["passNumber"] != number:
+            return error
+        registered = set(sparse["registered"])
+        ids = [
+            key
+            for i, key in enumerate(state["photoIds"], 1)
+            if f"p{i:06d}" in registered
+        ]
+        if ids and len(ids) == len(registered):
+            return {
+                **error,
+                "details": {**details, "photoIds": ids, "passNumber": number},
+            }
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return error
+
+
+def fail_job(store, run, error):
+    state = store.status(run)
+    if state["status"] == "PROCESSING":
+        store.fail(run, with_frames(store, state, error))
+    store.discard_unregistered(run, state["passNumber"])
 
 
 def execute_job(store, run):
@@ -175,9 +217,10 @@ def execute_job(store, run):
         # БД временно недоступна. После восстановления читаем отчёт с диска.
         raise
     except JobError as exc:
-        store.fail(run, exc.error)
+        fail_job(store, run, exc.error)
     except OSError:
-        store.fail(
+        fail_job(
+            store,
             run,
             {
                 "code": "storage_error",
@@ -187,7 +230,8 @@ def execute_job(store, run):
         )
     except Exception:
         logger.exception("Не удалось завершить запуск %s", run)
-        store.fail(
+        fail_job(
+            store,
             run,
             {
                 "code": "processing_failed",
@@ -201,9 +245,28 @@ def recover_job(store, run):
     try:
         folder = store.folder(run, store.status(run)["passNumber"])
         finish(store, run, read_json(folder / "result.json"))
-    except (OSError, ValueError, TypeError, KeyError, JobError):
-        store.fail(run, interrupted())
-        store.discard_unregistered(run, store.status(run)["passNumber"])
+    except FileNotFoundError:
+        fail_job(store, run, interrupted())
+    except (ValueError, TypeError, KeyError, AttributeError, IndexError, JobError):
+        fail_job(
+            store,
+            run,
+            {
+                "code": "invalid_report",
+                "message": "Повреждён отчёт вычислений.",
+                "action": "Проверьте хранилище и повторите построение.",
+            },
+        )
+    except OSError:
+        fail_job(
+            store,
+            run,
+            {
+                "code": "storage_error",
+                "message": "Не удалось прочитать отчёт вычислений.",
+                "action": "Проверьте доступ к файлам и свободное место.",
+            },
+        )
 
 
 def supervise(store, run):
@@ -233,10 +296,18 @@ def supervise(store, run):
     child.close()
 
 
-def serve(work, stop, signal):
+def stopping(stop, timeout=0):
+    try:
+        return stop.poll(timeout)
+    except (BrokenPipeError, EOFError):
+        return True
+
+
+def serve(work, stop):
+    if os.name == "nt":
+        bind_windows_job()
     store = RunStore(work, initialize=False)
-    while not stop.is_set():
-        signal.clear()
+    while not stopping(stop):
         try:
             deletion.clean(store)
             # Единственный worker. Здесь нет ещё выполняющегося расчёта.
@@ -244,14 +315,14 @@ def serve(work, stop, signal):
                 recover_job(store, pending)
             run = store.claim()
             if run is None:
-                signal.wait(1)
+                stopping(stop, 0.25)
             else:
                 supervise(store, run)
         except JobError:
             continue  # Проект удалён после выбора задания.
         except (OSError, sqlite3.Error):
             logger.exception("Не удалось обновить очередь заданий")
-            stop.wait(1)
+            stopping(stop, 1)
 
 
 class JobQueue:
@@ -260,8 +331,8 @@ class JobQueue:
         self.root = self.store.root
         self.capacity = capacity
         self.ctx = multiprocessing.get_context("spawn")
-        self.signal = self.ctx.Event()
-        self.stop = self.ctx.Event()
+        self.stop = threading.Event()
+        self.monitor = None
         self.process = None
 
     def start(self):
@@ -273,32 +344,54 @@ class JobQueue:
             except sqlite3.OperationalError:
                 break  # Повторит единственный worker после восстановления БД.
         self._recover_legacy()
-        self.process = self.ctx.Process(
-            target=serve,
-            args=(self.store.work, self.stop, self.signal),
-            name="reconstruction-queue",
+        self._spawn()
+        self.monitor = threading.Thread(target=self._watch, daemon=True)
+        self.monitor.start()
+
+    def _spawn(self):
+        # После аварии не переиспользуем блокировки завершённого процесса.
+        receiver, sender = self.ctx.Pipe(duplex=False)
+        process = self.ctx.Process(
+            target=serve, args=(self.store.work, receiver), name="reconstruction-queue"
         )
-        self.process.start()
+        with receiver:
+            process.start()
+        self.sender = sender
+        self.process = process
+
+    def _watch(self):
+        while True:
+            self.process.join()
+            self.sender.close()
+            while not self.stop.wait(1):
+                try:
+                    self._spawn()
+                    break
+                except OSError:
+                    logger.exception("Не удалось перезапустить обработчик")
+            else:
+                return
+            if self.stop.is_set():
+                self.sender.close()
 
     def close(self):
         self.stop.set()
-        self.signal.set()
-        if self.process:
-            self.process.join()
+        if self.monitor:
+            self.sender.close()
+            self.monitor.join()
 
     def wait_idle(self, timeout=300):
         deadline = time.monotonic() + timeout
         while self.store.count():
-            if not self.process.is_alive() or time.monotonic() >= deadline:
+            if time.monotonic() >= deadline:
                 raise TimeoutError("Очередь вычислений не завершила работу.")
             time.sleep(0.1)
 
     def delete_project(self, project):
         deletion.retire(self.store, project)
-        self.signal.set()
         deadline = time.monotonic() + 2
         while deletion.pending(self.store, project):
-            if not self.process or not self.process.is_alive():
+            if not self.process:
                 deletion.clean(self.store)
                 return not deletion.pending(self.store, project)
             if time.monotonic() >= deadline:
@@ -310,7 +403,6 @@ class JobQueue:
         number = self.store.enqueue(
             project, run, ids, config, self.capacity, hashes=hashes, legacy=legacy
         )
-        self.signal.set()
         return number
 
     def submit(

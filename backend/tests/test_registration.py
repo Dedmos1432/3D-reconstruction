@@ -61,7 +61,7 @@ class RegistrationTests(TestCase):
             src = self.root / "jobs" / run / "pass-1"
             dest = self.store.folder(run)
             dest.mkdir(parents=True)
-            for name in ("result.json", "model.glb"):
+            for name in ("result.json", "model.glb", "sfm.json"):
                 shutil.copyfile(src / name, dest / name)
         self.file = self.store.folder("first") / "model.glb"
 
@@ -98,6 +98,25 @@ class RegistrationTests(TestCase):
         with store.projects.transaction(write=False) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM models").fetchone()[0], 2)
             self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
+
+    def test_interrupted_publication_keeps_last_real_model_and_frame_ids(self):
+        self.confirm()
+        folder = self.store.folder("second")
+        (folder / "model.glb").rename(folder / "model.pending")
+        (folder / "result.json").unlink()
+        recover_job(self.store, "second")
+        state = self.store.status("second", "room")
+        self.assertEqual((state["status"], state["currentStage"]), ("ERROR", "SAVING"))
+        self.assertEqual(state["error"]["code"], "interrupted")
+        self.assertEqual(
+            set(state["error"]["details"]["photoIds"]), set(state["photoIds"])
+        )
+        self.assertFalse((folder / "model.pending").exists())
+        self.assertIsNone(state["modelId"])
+        self.assertEqual(self.store.history("room")["latestModelRunId"], "first")
+        validate_glb(
+            self.store.model_path("first", "room"), self.results["first"]["modelSha256"]
+        )
 
     def test_recover_from_disk_after_unavailable_database(self):
         with (

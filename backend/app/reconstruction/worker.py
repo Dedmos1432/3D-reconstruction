@@ -175,7 +175,12 @@ def compute(root: Path, *, full: bool = False, managed: bool = False) -> None:
     )
     if managed:
         result["projectId"] = work.project
-    save_json(root / "result.json", result)
+    try:
+        save_json(root / "result.json", result)
+    except OSError:
+        if __name__ == "__main__":
+            sys.exit(74)
+        raise
 
 
 if __name__ == "__main__":

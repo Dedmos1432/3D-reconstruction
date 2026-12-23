@@ -34,11 +34,24 @@ def bind_windows_job():
         raise c.WinError(c.get_last_error())
 
 
+def stop_if_orphaned():
+    import multiprocessing
+    import signal
+
+    parent = multiprocessing.parent_process()
+    if parent:
+        parent.join()
+        os.killpg(os.getpgrp(), signal.SIGKILL)
+
+
 def calculate(work, run):
     if os.name == "nt":
         bind_windows_job()
     else:
+        import threading
+
         os.setsid()
+        threading.Thread(target=stop_if_orphaned, daemon=True).start()
     from .errors import JobError
     from .jobs import execute_job
     from .runs import RunStore

@@ -108,8 +108,10 @@ internal fun JSONObject.explanation(): String =
 internal fun Response<ResponseBody>.checked(): ResponseBody {
     if (isSuccessful) return checkNotNull(body())
     val json = errorBody()?.use { it.string() }
-    if (code() == 429 || code() in 500..599) throw IOException()
-    val error = json?.let { JSONObject(it).optJSONObject("error") }
+    val error = json?.let { runCatching { JSONObject(it).optJSONObject("error") }.getOrNull() }
+    // Повтор загрузки не исправит отсутствие или повреждение уже зарегистрированного файла.
+    val unavailableModel = code() == 500 && error?.optString("code") in setOf("missing_model", "damaged_model")
+    if (code() == 429 || (code() in 500..599 && !unavailableModel)) throw IOException()
     if (error != null) throw RemoteFailure(error.explanation())
     error("Некорректный ответ сервера.")
 }
@@ -133,6 +135,7 @@ internal data class RunStatusDto(
     val error: String?,
     val checksum: String?,
     val identity: ServerRunIdentity?,
+    val affectedFrames: List<Int>,
 ) {
     companion object {
         fun parse(json: JSONObject, request: RunRequestDto): RunStatusDto {
@@ -161,13 +164,23 @@ internal data class RunStatusDto(
             require(report.size == used.length() + unused.length())
             if (status == RunStatus.READY || status == RunStatus.ERROR) require(report.keys == ids)
             if (status == RunStatus.PROCESSING) requireNotNull(stage)
-            val error = if (status == RunStatus.ERROR) json.getJSONObject("error").explanation() else null
+            val failure = if (status == RunStatus.ERROR) json.getJSONObject("error") else null
+            val details = failure?.optJSONObject("details")
+            val affected = buildSet {
+                details?.optString("photoId")?.let { add(it) }
+                details?.optJSONArray("photoIds")?.let { array ->
+                    repeat(array.length()) { add(array.optString(it)) }
+                }
+            }
+            val frames = request.photos.mapIndexedNotNull { index, photo ->
+                if (photo.id in affected) index + 1 else null
+            }
             val checksum = if (status == RunStatus.READY) {
                 require(used.length() >= 3)
                 json.getString("modelSha256").also { require(it.matches(Regex("[a-f0-9]{64}"))) }
             } else null
             val identity = ServerRunIdentity.parse(json)
-            return RunStatusDto(status, stage, report, error, checksum, identity)
+            return RunStatusDto(status, stage, report, failure?.explanation(), checksum, identity, frames)
         }
     }
 }

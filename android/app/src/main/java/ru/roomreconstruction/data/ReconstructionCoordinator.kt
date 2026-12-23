@@ -184,7 +184,11 @@ internal class ReconstructionCoordinator @Inject constructor(
                 when (status.status) {
                     RunStatus.QUEUED, RunStatus.PROCESSING -> PollResult.PENDING
                     RunStatus.ERROR -> {
-                        store.fail(project, run, checkNotNull(status.error), report)
+                        val reason = checkNotNull(status.error)
+                        val message = if (status.affectedFrames.isEmpty()) reason else context.getString(
+                            R.string.run_frame_error, reason, status.affectedFrames.joinToString(", "),
+                        )
+                        store.fail(project, run, message, report)
                         PollResult.DONE
                     }
                     RunStatus.READY -> {
@@ -214,6 +218,10 @@ internal class ReconstructionCoordinator @Inject constructor(
             } catch (error: RemoteFailure) {
                 store.fail(project, run, error.explanation, report)
                 PollResult.DONE
+            } catch (_: android.database.sqlite.SQLiteFullException) {
+                // Если даже запись уведомления невозможна, WorkManager повторит тот же запуск.
+                store.connectionNotice(project, run, context.getString(R.string.database_full))
+                PollResult.RETRY
             } catch (error: IOException) {
                 currentCoroutineContext().ensureActive()
                 val message = if (saving) R.string.model_save_retry else R.string.connection_failed

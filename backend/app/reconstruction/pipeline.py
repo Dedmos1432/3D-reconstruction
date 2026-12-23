@@ -41,6 +41,13 @@ def _prepare_inputs(photos: Iterable[PhotoInput], work: Workspace, config: RunCo
         except PipelineError as exc:
             exc.error["details"]["photo_id"] = photo_id
             raise
+        except OSError as exc:
+            raise PipelineError(
+                "storage_error",
+                f"Не удалось сохранить рабочие файлы кадра № {index}.",
+                "Проверьте свободное место и права на запись.",
+                photo_id=photo_id,
+            ) from exc
         matches = hashes.setdefault(image["sha256"], [])
         for previous in matches:
             if not same_bytes(root / image["original"], root / previous["original"]):
@@ -203,6 +210,8 @@ def _process_pass(work: Workspace, photos, config: RunConfig, full: bool) -> dic
                 stderr=subprocess.STDOUT,
                 check=False,
             )
+        if process.returncode == 74:
+            raise OSError("Не удалось записать отчёт вычислений.")
         if process.returncode != 0:
             stage = current_stage(root, stage)
             raise PipelineError(
